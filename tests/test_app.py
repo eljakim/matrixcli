@@ -15,7 +15,9 @@ from matrixcli.app import (
     SENDER_COLORS,
     ActionScreen,
     ComposerArea,
+    ConfirmScreen,
     DownloadScreen,
+    EntryItem,
     HistoryScreen,
     HomeScreen,
     MatrixApp,
@@ -856,7 +858,8 @@ class TestEditedMessages:
 
     def body_cell(self, screen, index):
         # Last row of the two-column grid: the timestamp and the message text.
-        grid = screen._render_message(screen.messages[index], None, index)
+        by_id = {x.event_id: x for x in screen.messages}
+        grid = screen._render_message(screen.messages[index], None, by_id)
         return list(grid.columns[1].cells)[-1].plain
 
     def test_edit_collapses_into_one_line_with_a_marker(self, monkeypatch):
@@ -1091,13 +1094,14 @@ class TestComposerPanel:
 class TestMessageRendering:
     """Colour, mention flag, reaction row: what one message line shows."""
 
-    def screen(self, monkeypatch, reactions=()):
+    def screen(self, monkeypatch, reactions=(), redacted=()):
         screen = RoomScreen(make_entry())
         fake_app = SimpleNamespace(
             session=SimpleNamespace(
                 my_name="Me",
                 cfg=SimpleNamespace(user_id="@me:hs"),
                 reaction_summary=lambda room_id, event_id: list(reactions),
+                is_redacted=lambda room_id, event_id: event_id in redacted,
             )
         )
         monkeypatch.setattr(
@@ -1106,7 +1110,7 @@ class TestMessageRendering:
         return screen
 
     def body_cell(self, screen, m):
-        grid = screen._render_message(m, None, 0)
+        grid = screen._render_message(m, None, {})
         return list(grid.columns[1].cells)[-1]
 
     def test_delivered_own_message_uses_the_normal_colour(self, monkeypatch):
@@ -1125,7 +1129,7 @@ class TestMessageRendering:
         screen = self.screen(monkeypatch)
         ping = Message(sender="@a:hs", sender_name="A", body="hey you", ts=1,
                        event_id="$1", mentions_me=True)
-        grid = screen._render_message(ping, None, 0)
+        grid = screen._render_message(ping, None, {})
         time_cell = list(grid.columns[0].cells)[-1]
         assert isinstance(time_cell, Text) and time_cell.style == "bold red"
         assert self.body_cell(screen, ping).plain.endswith(" @")
@@ -1139,7 +1143,8 @@ class TestMessageRendering:
         m = Message(sender="@b:hs", sender_name="Bob", body="the reply", ts=2,
                     event_id="$r", reply_to="$orig", reply_name="@a:hs",
                     reply_snippet="stale fallback")
-        grid = screen._render_message(m, None, 0)
+        by_id = {x.event_id: x for x in screen.messages}
+        grid = screen._render_message(m, None, by_id)
         cells = [c.plain for c in grid.columns[1].cells if isinstance(c, Text)]
         assert "> Alice: original text" in cells
         assert cells[-1] == "the reply"
@@ -1150,16 +1155,140 @@ class TestMessageRendering:
         m = Message(sender="@b:hs", sender_name="Bob", body="the reply", ts=2,
                     event_id="$r", reply_to="$gone", reply_name="Alice",
                     reply_snippet="what she said")
-        grid = screen._render_message(m, None, 0)
+        grid = screen._render_message(m, None, {})
         cells = [c.plain for c in grid.columns[1].cells if isinstance(c, Text)]
         assert "> Alice: what she said" in cells
+
+    def test_reply_to_a_redacted_target_hides_the_deleted_text(self, monkeypatch):
+        # The replied-to message was deleted: its old text must not come back
+        # through the reply row's fallback snippet (the composer hides it too).
+        screen = self.screen(monkeypatch, redacted=["$gone"])
+        m = Message(sender="@b:hs", sender_name="Bob", body="the reply", ts=2,
+                    event_id="$r", reply_to="$gone", reply_name="Alice",
+                    reply_snippet="the secret plan")
+        grid = screen._render_message(m, None, {})
+        cells = [c.plain for c in grid.columns[1].cells if isinstance(c, Text)]
+        assert all("the secret plan" not in c for c in cells)
+        assert any(c.startswith("> Alice") for c in cells)
+
+    def test_emote_renders_in_the_action_style(self, monkeypatch):
+        screen = self.screen(monkeypatch)
+        m = Message(sender="@a:hs", sender_name="Alice", body="waves", ts=1,
+                    event_id="$1", emote=True)
+        assert self.body_cell(screen, m).plain == "* Alice waves"
 
     def test_reaction_row_renders_counts(self, monkeypatch):
         screen = self.screen(monkeypatch, reactions=[("👍", 3), ("🎉", 1)])
         m = Message(sender="@a:hs", sender_name="A", body="vote!", ts=1,
                     event_id="$1")
-        grid = screen._render_message(m, None, 0)
+        grid = screen._render_message(m, None, {})
         assert list(grid.columns[1].cells)[-1].plain == "👍 3  🎉 1"
+
+
+class TestReplyTargetLookup:
+    """A reply row resolves its target by dict lookup, not a per-row scan of
+    the window plus a redaction cache walk (the old O(replies x messages))."""
+
+    def screen(self, monkeypatch, redaction_calls):
+        screen = RoomScreen(make_entry())
+        fake_app = SimpleNamespace(
+            session=SimpleNamespace(
+                my_name="Me",
+                cfg=SimpleNamespace(user_id="@me:hs"),
+                reaction_summary=lambda room_id, event_id: [],
+                is_redacted=lambda room_id, event_id: (
+                    redaction_calls.append(event_id) or False
+                ),
+            )
+        )
+        monkeypatch.setattr(
+            RoomScreen, "app", property(lambda self: fake_app), raising=False
+        )
+        return screen
+
+    def test_on_screen_targets_resolve_without_a_redaction_scan(self, monkeypatch):
+        calls = []
+        screen = self.screen(monkeypatch, calls)
+        root = Message(sender="@a:hs", sender_name="Alice", body="root text",
+                       ts=1, event_id="$root")
+        replies = [
+            Message(sender="@b:hs", sender_name="Bob", body=f"reply {i}",
+                    ts=10 + i, event_id=f"$r{i}", reply_to="$root",
+                    reply_name="@a:hs", reply_snippet="stale fallback")
+            for i in range(20)
+        ]
+        screen.messages = [root] + replies
+        by_id = {m.event_id: m for m in screen.messages}
+        for m in replies:
+            cells = [
+                c.plain
+                for c in screen._render_message(m, None, by_id).columns[1].cells
+                if isinstance(c, Text)
+            ]
+            # The quote shows the on-screen target's current text, unchanged.
+            assert "> Alice: root text" in cells
+        # Every target was in the dict, so the redaction fallback never ran.
+        assert calls == []
+
+    def test_out_of_window_target_still_uses_the_redaction_fallback(self, monkeypatch):
+        calls = []
+        screen = self.screen(monkeypatch, calls)
+        screen.messages = []
+        m = Message(sender="@b:hs", sender_name="Bob", body="reply", ts=2,
+                    event_id="$r", reply_to="$gone", reply_name="Alice",
+                    reply_snippet="fallback")
+        screen._render_message(m, None, {})
+        # Not on screen: the archive/cache redaction check is the fallback.
+        assert calls == ["$gone"]
+
+
+class TestHighlightSinglePass:
+    """j/k highlighting styles the lines and scrolls the selected one into
+    view in a single traversal of the widget list."""
+
+    class FakeLine:
+        def __init__(self, idx):
+            self.msg_index = idx
+            self.selected = None
+            self.scrolled = False
+
+        def set_class(self, on, name):
+            if name == "selected":
+                self.selected = on
+
+        def scroll_visible(self, animate=False):
+            self.scrolled = True
+
+    def wire(self, monkeypatch, screen, lines, traversals):
+        def fake_query(selector):
+            traversals["n"] += 1
+            return list(lines)
+
+        monkeypatch.setattr(screen, "query", fake_query, raising=False)
+        monkeypatch.setattr(screen, "refresh_bindings", lambda: None, raising=False)
+
+    def test_one_traversal_styles_and_scrolls(self, monkeypatch):
+        screen = RoomScreen(make_entry())
+        lines = [self.FakeLine(i) for i in range(5)]
+        traversals = {"n": 0}
+        self.wire(monkeypatch, screen, lines, traversals)
+        screen.selected = 3
+        screen._highlight()
+        assert traversals["n"] == 1  # was two passes before the fix
+        assert [l.selected for l in lines] == [False, False, False, True, False]
+        assert lines[3].scrolled
+        assert all(not l.scrolled for i, l in enumerate(lines) if i != 3)
+
+    def test_no_scroll_still_styles_the_selection(self, monkeypatch):
+        screen = RoomScreen(make_entry())
+        lines = [self.FakeLine(i) for i in range(3)]
+        traversals = {"n": 0}
+        self.wire(monkeypatch, screen, lines, traversals)
+        screen.selected = 1
+        screen._highlight(scroll=False)
+        assert traversals["n"] == 1
+        assert [l.selected for l in lines] == [False, True, False]
+        assert all(not l.scrolled for l in lines)
 
 
 class TestThreadKeyGating:
@@ -1332,6 +1461,55 @@ class TestSendResilience:
         done, notices = asyncio.run(run())
         assert done.get("sent") == "hi"  # the worker was not cancelled
         assert any("boom" in n and "general" in n for n in notices)
+
+    def test_failed_send_after_leaving_the_room_keeps_the_text(self):
+        gate = asyncio.Event()
+        notices = []
+
+        async def send(room_id, text, **kwargs):
+            await gate.wait()
+            return False, "boom"
+
+        session = SimpleNamespace(
+            cfg=SimpleNamespace(user_id="@me:hs"),
+            my_name="Me",
+            client=SimpleNamespace(rooms={}),
+            last_event_id={},
+            load_history=lambda room_id, limit=40, cached_only=False: _async([]),
+            fetch_fully_read=lambda room_id: _async(None),
+            mark_read=lambda room_id: _async(None),
+            start_backfill=lambda room_id: None,
+            reset_pagination=lambda room_id: None,
+            drafts={},
+            reaction_summary=lambda room_id, event_id: [],
+            send=send,
+        )
+
+        class RoomApp(App):
+            def on_mount(self):
+                self.session = session
+                self.last_sync_at = None
+                self.sync_ok = True
+                return self.push_screen(RoomScreen(make_entry()))
+
+        async def run():
+            app = RoomApp()
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                app.notify = lambda message, **kw: notices.append(message)
+                for ch in "hi":
+                    await pilot.press(ch)
+                await pilot.press("enter")
+                await pilot.pause()
+                await pilot.press("escape")  # leave while the send is in flight
+                await pilot.pause()
+                gate.set()
+                await app.workers.wait_for_complete()
+
+        asyncio.run(run())
+        # Not swallowed with the room: the text is parked in drafts so a reopen
+        # (and "n"/"r") hands it back.
+        assert session.drafts.get("!a:hs") == "hi"
 
 
 class TestRoomFlows:
@@ -4048,3 +4226,158 @@ class TestCheckCommand:
         assert _check(cfg, "plain") == 2
         out = capsys.readouterr()
         assert out.out == "" and out.err.strip() == "token rejected"
+
+
+class TestHomeInviteActions:
+    """The dashboard's invite accept/decline and room-leave keys all confirm
+    first; Enter no longer accepts an invite outright."""
+
+    def test_accepting_an_invite_is_gated_by_a_confirm(self):
+        pushed = []
+        invite = make_entry(is_invite=True, title="Club")
+        fake = SimpleNamespace(
+            app=SimpleNamespace(
+                push_screen=lambda screen, cb=None: pushed.append(screen)
+            ),
+            run_worker=lambda *a, **k: None,
+        )
+        event = SimpleNamespace(item=EntryItem(invite, "Club"))
+        asyncio.run(HomeScreen.on_list_view_selected(fake, event))
+        assert len(pushed) == 1 and isinstance(pushed[0], ConfirmScreen)
+
+    def test_reject_invite_confirms_first(self):
+        pushed = []
+        invite = make_entry(is_invite=True, title="Club")
+        fake = SimpleNamespace(
+            _selected_entry=lambda: invite,
+            app=SimpleNamespace(
+                push_screen=lambda screen, cb=None: pushed.append(screen)
+            ),
+            run_worker=lambda *a, **k: None,
+        )
+        HomeScreen.action_reject_invite(fake)
+        assert len(pushed) == 1 and isinstance(pushed[0], ConfirmScreen)
+
+    def test_leave_room_confirms_first(self):
+        pushed = []
+        room = make_entry(title="general")
+        fake = SimpleNamespace(
+            _selected_entry=lambda: room,
+            app=SimpleNamespace(
+                push_screen=lambda screen, cb=None: pushed.append(screen)
+            ),
+            run_worker=lambda *a, **k: None,
+        )
+        HomeScreen.action_leave_room(fake)
+        assert len(pushed) == 1 and isinstance(pushed[0], ConfirmScreen)
+
+
+class TestSyncBackfillKick:
+    """A room that goes archive_stale mid-visit must have its repair walk
+    kicked by the sync handler, not only at reopen (Fix B). start_backfill is
+    idempotent, so the handler can call it for every open room every sync."""
+
+    def test_open_room_gets_start_backfill_each_sync(self, monkeypatch):
+        import matrixcli.app as appmod
+
+        class FakeSyncResponse:
+            pass
+
+        class _StopLoop(BaseException):
+            pass
+
+        monkeypatch.setattr(appmod, "SyncResponse", FakeSyncResponse)
+        monkeypatch.setattr(appmod, "_refresh_terminal_title", lambda *a, **k: None)
+
+        room = RoomScreen(make_entry(room_id="!r:hs"))
+        room.run_worker = lambda *a, **k: None
+        room.refresh_messages = lambda: None
+
+        kicked = []
+        calls = {"n": 0}
+        resp = FakeSyncResponse()
+
+        async def fake_sync(timeout=0, full_state=False):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return resp
+            raise _StopLoop  # break out after the first full iteration
+
+        session = SimpleNamespace(
+            client=SimpleNamespace(sync=fake_sync, should_upload_keys=False),
+            _record_room_timestamps=lambda r: None,
+            spaces_with_child_changes=lambda r: [],
+            _heal_refetch=set(),
+            start_backfill=kicked.append,
+            _backfill_failed_at={},
+        )
+        driver = SimpleNamespace(
+            session=session,
+            sync_ok=False,
+            last_sync_at=None,
+            screen_stack=[room],
+            action_refresh_home=lambda: None,
+        )
+
+        async def main():
+            try:
+                await appmod.MatrixApp.sync_loop.__wrapped__(driver)
+            except _StopLoop:
+                pass
+
+        asyncio.run(main())
+        assert kicked == ["!r:hs"]
+
+    def test_recently_failed_walk_is_not_re_kicked(self, monkeypatch):
+        import time as _time
+
+        import matrixcli.app as appmod
+
+        class FakeSyncResponse:
+            pass
+
+        class _StopLoop(BaseException):
+            pass
+
+        monkeypatch.setattr(appmod, "SyncResponse", FakeSyncResponse)
+        monkeypatch.setattr(appmod, "_refresh_terminal_title", lambda *a, **k: None)
+
+        room = RoomScreen(make_entry(room_id="!r:hs"))
+        room.run_worker = lambda *a, **k: None
+        room.refresh_messages = lambda: None
+
+        kicked = []
+        calls = {"n": 0}
+        resp = FakeSyncResponse()
+
+        async def fake_sync(timeout=0, full_state=False):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return resp
+            raise _StopLoop
+
+        session = SimpleNamespace(
+            client=SimpleNamespace(sync=fake_sync, should_upload_keys=False),
+            _record_room_timestamps=lambda r: None,
+            spaces_with_child_changes=lambda r: [],
+            _heal_refetch=set(),
+            start_backfill=kicked.append,
+            # Its walk failed a moment ago: within the cooldown it is skipped.
+            _backfill_failed_at={"!r:hs": _time.monotonic()},
+        )
+        driver = SimpleNamespace(
+            session=session,
+            sync_ok=False,
+            last_sync_at=None,
+            screen_stack=[room],
+            action_refresh_home=lambda: None,
+        )
+
+        async def main():
+            try:
+                await appmod.MatrixApp.sync_loop.__wrapped__(driver)
+            except _StopLoop:
+                pass
+
+        asyncio.run(main())
+        assert kicked == []

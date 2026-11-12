@@ -50,6 +50,7 @@ from nio import (
     KeyVerificationMac,
     JoinError,
     KeyVerificationStart,
+    InviteMemberEvent,
     LoginError,
     LocalProtocolError,
     MatrixRoom,
@@ -61,9 +62,14 @@ from nio import (
     RedactedEvent,
     RedactionEvent,
     RoomEncryptedMedia,
+    RoomKeyEvent,
+    RoomLeaveError,
     RoomMessage,
+    RoomMessageEmote,
     RoomMessageMedia,
     RoomMessagesError,
+    RoomReadMarkersResponse,
+    StickerEvent,
     SyncError,
     TagEvent,
     ToDeviceError,
@@ -86,15 +92,20 @@ MIN_SECTION_ROWS = 5
 # Minimum seconds between read-marker POSTs per room (see mark_read): a busy
 # open room refreshes every sync tick, and marking each tick spams the server.
 MARK_READ_INTERVAL = 2.0
+# Minimum seconds between debounced state.json rewrites (see _save_state_soon):
+# recency/unread snapshots change every sync tick while a room is open, and a
+# whole-file dump per tick is wasteful at peak traffic. close() force-flushes.
+STATE_SAVE_INTERVAL = 2.0
 
 # A room's archive file is rewritten whole, so a 100k-message room costs tens
 # of MB of JSON + AES-GCM per save. Once its backfill is done the only thing
 # that dirties it is new head messages, which the main cache's live window
 # also holds and re-folds in at the next save, so those rewrites can wait.
 ARCHIVE_SAVE_INTERVAL = 600.0
-# Prefix of the placeholders _to_message renders for undecryptable messages;
-# edit folding checks it so an unreadable edit never displaces readable text.
-UNDECRYPTABLE = "[encrypted"
+# The exact no-key placeholder body. Shared by both creation sites and the
+# legacy-cache migration so the three never drift apart; a real message that
+# merely starts with "[encrypted" must not be mistaken for this.
+NO_KEY_BODY = "[encrypted: no key for this message]"
 # Refuse to buffer/decrypt/write an attachment bigger than this. nio's download
 # reads the whole body into memory, so an unbounded one is a trivial OOM; the
 # sender also controls the advertised size, so both are checked.
@@ -476,11 +487,31 @@ class Message:
     edited_ts: int = 0  # newest edit folded into this message (0: never edited)
     original_body: str = ""  # the text before the first edit, for the history popup
     mentions_me: bool = False  # names us: red-flagged in the timeline
+    emote: bool = False  # an m.emote action, rendered "* <sender> <body>"
+    sticker: bool = False  # an m.sticker event, rendered as an image row
     # When the message was deleted (0: not deleted). ``body`` then holds
     # whatever text we received before the deletion, which the server no
     # longer has; the timeline renders a tombstone and the history popup
     # (Shift+Enter) reveals it.
     redacted_ts: int = 0
+    # A no-key / undecryptable-content placeholder whose body is not real text
+    # and may be replaced once keys arrive.
+    undecryptable: bool = False
+    # The Megolm session this placeholder is waiting on, set only on a genuine
+    # placeholder so _on_room_key heals it only when the arriving key matches.
+    # "" on every readable row (and on old caches, so they round-trip).
+    session_id: str = ""
+
+
+def _is_undecryptable(m: "Message") -> bool:
+    """Whether a cached row still needs new keys: its placeholder flag. A
+    redacted row has body="" and the flag False so it never matches. A row
+    whose readable bundled edit folds an unreadable original (undecryptable
+    False, original_body a placeholder) is deliberately NOT flagged: no merge
+    path ever replaces original_body, so flagging it would refetch the room
+    forever with nothing to heal. The current edit text is readable; only the
+    pre-edit history popup stays unreadable, a pre-existing minor display gap."""
+    return m.undecryptable
 
 
 def _media_info(event) -> dict:
@@ -530,14 +561,20 @@ def _thread_info(event) -> tuple[str, int]:
     relates = content.get("m.relates_to") or {}
     root = ""
     if isinstance(relates, dict) and relates.get("rel_type") == "m.thread":
-        root = relates.get("event_id") or ""
+        eid = relates.get("event_id")
+        # A sender can put anything here (a list, a number); only a plain
+        # string is a usable event id. A non-str would poison the cache and
+        # later crash fold_edits on an unhashable key.
+        root = eid if isinstance(eid, str) else ""
     # nio's megolm-decrypted schema constrains only type and content, so
     # unsigned is whatever the sender put there; .get on a str would raise
     # straight out of the sync callback and abort the whole batch.
     unsigned = src.get("unsigned")
     relations = unsigned.get("m.relations") if isinstance(unsigned, dict) else None
     thread = relations.get("m.thread") if isinstance(relations, dict) else None
-    count = thread.get("count", 0) or 0 if isinstance(thread, dict) else 0
+    count = thread.get("count", 0) if isinstance(thread, dict) else 0
+    if not isinstance(count, int):  # bool counts as int; a str/list does not
+        count = 0
     return root, count
 
 
@@ -568,7 +605,10 @@ def _edit_target(event) -> str:
     src = getattr(event, "source", {}) or {}
     relates = (src.get("content", {}) or {}).get("m.relates_to") or {}
     if isinstance(relates, dict) and relates.get("rel_type") == "m.replace":
-        return relates.get("event_id") or ""
+        eid = relates.get("event_id")
+        # Only a string id: a list/number here would ride into Message.replaces
+        # and crash fold_edits' targets.get() on an unhashable key.
+        return eid if isinstance(eid, str) else ""
     return ""
 
 
@@ -604,7 +644,8 @@ def _reply_target(event) -> str:
         return ""
     if relates.get("rel_type") == "m.thread" and relates.get("is_falling_back"):
         return ""
-    return in_reply.get("event_id") or ""
+    eid = in_reply.get("event_id")
+    return eid if isinstance(eid, str) else ""
 
 
 def _strip_reply_fallback(body: str) -> tuple[str, str, str]:
@@ -640,11 +681,19 @@ def fold_edits(messages: list[Message]) -> list[Message]:
     for the history popup, and the edit event itself drops out. An edit whose
     target is outside the loaded window stays as its own message, so nothing a
     sender wrote is silently hidden."""
-    targets = {m.event_id: m for m in messages if m.event_id and not m.replaces}
+    targets = {
+        m.event_id: m
+        for m in messages
+        if isinstance(m.event_id, str) and m.event_id and not m.replaces
+    }
 
     def rewrites(m: Message) -> bool:
         # Only the original sender's own edits count, or a stranger could
-        # rewrite what someone else said in front of us.
+        # rewrite what someone else said in front of us. The str guard keeps
+        # a poisoned cache row (a list id slipped past before the helpers were
+        # hardened) from raising on the unhashable targets.get() lookup.
+        if not isinstance(m.replaces, str) or not m.replaces:
+            return False
         target = targets.get(m.replaces)
         return target is not None and target.sender == m.sender
 
@@ -667,16 +716,17 @@ def fold_edits(messages: list[Message]) -> list[Message]:
             # Edits never render as their own row; a redacted one does not
             # render as a tombstone either, it simply stops applying.
             continue
-        if (m.event_id, m.edited_ts) in retracted and m.original_body:
+        eid = m.event_id if isinstance(m.event_id, str) else ""
+        if eid and (eid, m.edited_ts) in retracted and m.original_body:
             m = replace(m, body=m.original_body, original_body="", edited_ts=0)
-        edit = newest.get(m.event_id)
+        edit = newest.get(eid)
         # The server bundles the latest edit onto the original (see
         # _to_message), so a message can arrive already folded; only a newer
         # edit event than that one has anything to add.
         if edit is not None and edit.ts >= m.edited_ts:
             # An edit we hold no key for marks the message as edited but must
             # not displace text we can read.
-            if edit.body.startswith(UNDECRYPTABLE):
+            if edit.undecryptable:
                 m = replace(m, edited_ts=edit.ts)
             else:
                 # The rewritten text may add or drop the mention.
@@ -755,6 +805,12 @@ class MatrixSession:
         self._cross_signing: dict[str, bytes] = cfg.load_cross_signing()
         self.my_name = cfg.user_id  # our own display name, filled on first sync
         self.direct_by_room: dict[str, str] = {}  # room_id -> other user id
+        # Rooms whose pending invite was flagged is_direct, room_id -> peer:
+        # accepting one adds it to m.direct, which the server never does for us.
+        self._direct_invites: dict[str, str] = {}
+        # Background m.direct updates kicked off by accept_invite; tracked only
+        # to keep a reference so the task is not garbage-collected mid-flight.
+        self._direct_tasks: set[asyncio.Task] = set()
         self.timelines: dict[str, deque[Message]] = defaultdict(
             lambda: deque(maxlen=TIMELINE_CAP)
         )
@@ -827,6 +883,11 @@ class MatrixSession:
         self._cache_dirty = False
         self._cache_saved_at = 0.0
         self._cache_saving = False  # a threaded write is in flight
+        # state.json write debounce (see _save_state_soon): the frequent
+        # recency/unread writes collapse to at most one per STATE_SAVE_INTERVAL,
+        # force-flushed on close(). Rare important writes stay immediate.
+        self._state_dirty = False
+        self._state_saved_at = 0.0
         # Set once _restore_timelines has read the file. A session that never
         # restored (--verify, --check, --export-keys: they connect without a
         # dashboard) holds empty timelines, so saving would rewrite the cache
@@ -849,6 +910,33 @@ class MatrixSession:
         self.archive_tokens: dict[str, str] = {}
         self.archive_done: set[str] = set()
         self.archive_stale: set[str] = set()
+        # room id -> the newest contiguous archived ts at the moment a gap
+        # staled a done room, recorded BEFORE the post-gap events fold in.
+        # The recover walk uses it as a floor: a done archive folds the live
+        # window in on every save, so the first head chunk is all-known and a
+        # naive recover stops above the real hole; the floor makes the walk
+        # descend past the folded post-gap window to the old contiguous head.
+        # Persisted (see _timeline_payload) and cleared once re-covered.
+        self.gap_floor: dict[str, int] = {}
+        # Rooms whose live window still holds a no-key placeholder after an
+        # import_keys; persisted to disk (see _timeline_payload) so the refetch
+        # survives the --import-keys process exiting, and re-flagged on the
+        # next launch (see _restore_timelines) even when the sync token matches.
+        self._refetch_rooms: set[str] = set()
+        # Rooms a "limited" sync punched a hole in (a gap between the cached
+        # tail and the new sync window); persisted to disk (see
+        # _timeline_payload) so the gap is not forgotten when the next launch
+        # resumes at the aligned token, which would otherwise serve the holed
+        # cache with zero fetches. Re-flagged on the next launch even when the
+        # sync token matches (see _restore_timelines), cleared once a
+        # load_history fetch covers the gap. Distinct from _refetch_rooms: that
+        # is about no-key placeholders, this about missing events.
+        self._gapped_rooms: set[str] = set()
+        # Rooms whose open RoomScreen the app's sync loop should force-refresh
+        # this tick because a room key just healed a placeholder (see
+        # _on_room_key): the live-refresh is gated on last_event_id, which a
+        # to-device key never moves. Transient, drained by the app, not persisted.
+        self._heal_refetch: set[str] = set()
         # Rooms present in client.rooms only because _ensure_room registered a
         # bare MatrixRoom for them. Their unread/highlight counters are nio
         # defaults (0), not server truth, so the dashboard must keep serving
@@ -866,6 +954,9 @@ class MatrixSession:
         # nicety and must never compete with itself for a loaded homeserver.
         self._backfill_gate = asyncio.Semaphore(1)
         self._backfill_tasks: dict[str, asyncio.Task] = {}
+        # When a room's walk last failed (network / RoomMessagesError), so the
+        # sync loop can back off instead of re-kicking a failing walk every tick.
+        self._backfill_failed_at: dict[str, float] = {}
         # Room whose walk currently holds the gate, for the sync-all popup.
         self.backfill_active: str | None = None
         # Image-preview bytes by mxc url, so j/k and reopened previews never
@@ -918,22 +1009,40 @@ class MatrixSession:
             return run
 
         self.client.add_event_callback(guarded(self._on_message), RoomMessage)
+        # nio delivers a MegolmEvent to event callbacks only when it could not
+        # decrypt it (a decryptable event arrives as the decrypted RoomMessage),
+        # so this placeholder path never shadows a readable message.
+        self.client.add_event_callback(
+            guarded(self._on_undecryptable), MegolmEvent
+        )
         self.client.add_event_callback(guarded(self._on_reaction), ReactionEvent)
+        self.client.add_event_callback(guarded(self._on_sticker), StickerEvent)
+        self.client.add_event_callback(
+            guarded(self._on_invite_member), InviteMemberEvent
+        )
         self.client.add_event_callback(
             guarded(self._on_redaction), RedactionEvent
         )
         self.client.add_room_account_data_callback(self._on_tags, TagEvent)
         self.client.add_presence_callback(self._on_presence, PresenceEvent)
+        # Persistent, additive to the verification flow's own dynamic to-device
+        # callbacks: nio stores an arriving Megolm session BEFORE running this,
+        # so a refetch flagged here decrypts the placeholder it heals.
+        self.client.add_to_device_callback(self._on_room_key, RoomKeyEvent)
 
         # nio decrypts a /messages chunk in place before room_messages()
         # returns, and the decrypted event it substitutes rebuilds
         # ``unsigned`` with only the transaction id, dropping the server's
         # m.relations aggregation (thread counts, the bundled newest edit)
         # that _to_message reads. Save each wrapper's unsigned before nio's
-        # handler runs and graft it back on (its own keys win on collision).
+        # handler runs and graft it back on (the server's copy wins, the
+        # decrypted event contributes only its own transaction id).
         orig_handle = self.client._handle_messages_response
 
         def handle_messages(response) -> None:
+            # Every chunk event that arrived encrypted, mapped to its wrapper's
+            # unsigned (None when the wrapper carried none). Membership tells a
+            # decrypted event apart from one that was plaintext all along.
             wrappers = {
                 e.event_id: (getattr(e, "source", None) or {}).get("unsigned")
                 for e in response.chunk
@@ -941,15 +1050,31 @@ class MatrixSession:
             }
             orig_handle(response)
             for e in response.chunk:
-                u = wrappers.get(getattr(e, "event_id", None))
-                if not u or isinstance(e, MegolmEvent):
-                    continue  # nothing saved, or the event stayed encrypted
-                merged = dict(u)
+                eid = getattr(e, "event_id", None)
+                if eid not in wrappers or isinstance(e, MegolmEvent):
+                    # Plaintext to begin with (its own unsigned is the server's
+                    # and must stay), or still encrypted: leave it alone.
+                    continue
                 own = (getattr(e, "source", None) or {}).get("unsigned")
-                # dict.update on a str raises ValueError, out through nio's
-                # receive_response and past load_history's network-only guard.
-                merged.update(own if isinstance(own, dict) else {})
-                e.source["unsigned"] = merged
+                txn = own.get("transaction_id") if isinstance(own, dict) else None
+                u = wrappers.get(eid)
+                if isinstance(u, dict):
+                    # The server wrapper's unsigned is authoritative: its
+                    # m.relations (thread counts, the bundled newest edit) is
+                    # the server's aggregation, which the sender cannot forge.
+                    # The decrypted event only legitimately contributes its own
+                    # transaction_id.
+                    merged = dict(u)
+                    if txn is not None:
+                        merged["transaction_id"] = txn
+                    e.source["unsigned"] = merged
+                else:
+                    # The wrapper had no unsigned at all, so there is no server
+                    # aggregation. nio leaves the decrypted event's OWN
+                    # plaintext unsigned in place (it overwrites only to inject
+                    # a transaction id), and that plaintext can carry a forged
+                    # m.relations: strip it down to the transaction id alone.
+                    e.source["unsigned"] = {"transaction_id": txn} if txn else {}
 
         self.client._handle_messages_response = handle_messages
 
@@ -1136,17 +1261,30 @@ class MatrixSession:
 
     def _reset_store(self) -> None:
         """Delete an unreadable crypto store and rebuild a fresh AsyncClient so
-        the next login starts with a store keyed by the current pickle key."""
+        the next login starts with a store keyed by the current pickle key.
+
+        The message cache (timelines.cache, the archive/ and media/ dirs) is
+        preserved: _reset_store never touches the store key, it only unlinks
+        the crypto-store files, so the rebuilt store reuses the same key and
+        the cache stays readable (nio's pickle_key IS cfg.get_or_create_store_
+        key(), the same secret the cache key is derived from). Keeping it is at
+        worst harmless, and a redacted message's body and every edit version
+        live ONLY in it and can never be refetched, so wiping it would destroy
+        real history for a failure that never touched it."""
+        keep = {
+            "instance.lock",  # this process holds the flock on it
+            self.cfg._timeline_cache_path.name,
+            self.cfg._archive_dir.name,
+            self.cfg._media_cache_dir.name,
+        }
         try:
             store = Path(self.cfg.store_path)
             for child in store.glob("*"):
-                if child.name == "instance.lock":
-                    continue  # this process holds the flock on it
+                if child.name in keep:
+                    continue
                 if child.is_file():
                     child.unlink()
                 elif child.is_dir():
-                    # The archive/ subdirectory: its files were encrypted
-                    # with the same pickle key and are equally unreadable.
                     for sub in child.glob("*"):
                         if sub.is_file():
                             sub.unlink()
@@ -1178,20 +1316,51 @@ class MatrixSession:
         that already has them (Element: Settings -> Security & Privacy -> Export
         E2E room keys) and load them here. Raises EncryptionError on a bad file
         or wrong passphrase, or the usual OSError if the file can't be read.
-        Clears cached decrypt-failure placeholders so the next history load
-        re-decrypts with the new keys."""
+
+        Deletes NO cached rows. It flags every room that still holds an
+        undecryptable placeholder for a re-download, persisted across relaunch
+        (see _refetch_rooms and _restore_timelines) so the new keys replace the
+        placeholders on the next history load; every redacted body and edit
+        version is preserved untouched."""
         await self.client.import_keys(infile, passphrase)
-        self.timelines.clear()
-        # The on-disk mirror and the archives hold the same placeholders;
-        # drop them too, or the next launch would seed them right back before
-        # any re-decryption. Rooms simply re-download on their next open.
-        self.archives.clear()
-        self.archive_tokens.clear()
-        self.archive_done.clear()
-        self.archive_stale.clear()
-        self._archive_dirty.clear()
-        self.cfg.clear_timeline_cache()
-        self._cache_dirty = False
+
+        # The CLI entry point (--import-keys, see _run_import_keys) connects but
+        # never syncs, so the on-disk cache is still unread here: the in-memory
+        # timelines/archives are empty. Load the cache first so the flagging
+        # acts on the real history. (In-app, after a sync, _cache_loaded is set.)
+        if not self._cache_loaded:
+            self._restore_timelines(resume=True)
+
+        # Nothing is removed: the merges in load_history and _backfill replace a
+        # placeholder by event id once the keys decrypt it, keeping already-
+        # decrypted and redacted bodies. We only signal where to refetch.
+        touched: set[str] = set()
+        for room_id, timeline in self.timelines.items():
+            if any(_is_undecryptable(m) for m in timeline):
+                # In-app with no relaunch: the live window refetches now. The
+                # persisted set covers the --import-keys exit, where these
+                # in-memory signals are lost before any sync.
+                self._refetch_rooms.add(room_id)
+                self.history_loaded.discard(room_id)
+                self.gap_gen[room_id] = self.gap_gen.get(room_id, 0) + 1
+                touched.add(room_id)
+        for room_id, arch in self.archives.items():
+            if any(_is_undecryptable(m) for m in arch.values()):
+                # Drop archive_done and the depth token so _backfill re-walks
+                # from the head instead of stopping at the first all-known
+                # chunk, and its placeholder-replacement branch heals them.
+                self.archive_stale.add(room_id)
+                self.archive_done.discard(room_id)
+                self.archive_tokens.pop(room_id, None)
+                touched.add(room_id)
+        if touched:
+            # Persist synchronously: --import-keys exits right after this, so
+            # the debounced saver would never run and the flags would stay only
+            # in memory. force=True also bypasses the per-room archive hold-back.
+            # Never clear_timeline_cache() here: that would unlink exactly the
+            # files holding the preserved history.
+            self._cache_dirty = True
+            self._save_timelines(force=True)
 
     def cache_allowed(self, room_id: str) -> bool:
         """Whether this room's messages may be persisted to disk. Global
@@ -1275,12 +1444,35 @@ class MatrixSession:
             for row in rows if isinstance(rows, list) else []:
                 if not isinstance(row, dict):
                     continue
+                kept = {k: v for k, v in row.items() if k in msg_fields}
+                # Heal a cache poisoned before the relation helpers were
+                # hardened: a list id would crash fold_edits on reload. Drop
+                # only the offending field (it defaults back to ""), never the
+                # whole row, so redacted bodies and edit versions survive.
+                for key in ("event_id", "replaces", "reply_to", "thread_root"):
+                    if key in kept and not isinstance(kept[key], str):
+                        del kept[key]
                 try:
-                    out.append(
-                        Message(**{k: v for k, v in row.items() if k in msg_fields})
-                    )
+                    m = Message(**kept)
                 except TypeError:
                     continue  # a field changed type across versions: skip it
+                # A row written before the undecryptable flag existed has no
+                # such key; infer it. Only a row with the EXACT generated
+                # placeholder shape (and not redacted) migrates to True, so a
+                # real message like "[encrypted] the launch code is 1234" is
+                # protected: the bare "[encrypted" prefix would over-flag it,
+                # and a later redaction refetch would then destroy its text.
+                # Only when absent, so a freshly saved False is respected.
+                if "undecryptable" not in row:
+                    placeholder = not m.redacted_ts and (
+                        m.body == NO_KEY_BODY
+                        or (
+                            m.body.startswith("[encrypted: could not decrypt (")
+                            and m.body.endswith(")]")
+                        )
+                    )
+                    m = replace(m, undecryptable=placeholder)
+                out.append(m)
             return out
 
         payload = self.cfg.load_timeline_cache()
@@ -1359,6 +1551,19 @@ class MatrixSession:
             for r in payload.get("archive_stale") or []
             if isinstance(r, str) and self.cache_allowed(r)
         )
+        # The recover-walk floor is recomputed from the live archive max only
+        # at gap-detection time (before the post-gap events fold in), so it
+        # cannot be rebuilt after a restart; carry the recorded value across.
+        self.gap_floor.update(
+            {
+                r: ts
+                for r, ts in (payload.get("gap_floor") or {}).items()
+                if isinstance(r, str)
+                and isinstance(ts, int)
+                and self.cache_allowed(r)
+                and r in self.archives
+            }
+        )
         token = self.client.next_batch or self.client.loaded_sync_token
         if not resume or payload.get("next_batch") != token:
             for room_id in list(self.timelines):
@@ -1368,6 +1573,52 @@ class MatrixSession:
             # Archive files without a main payload (corrupt or deleted) land
             # here too, via the token mismatch: their alignment is unknown.
             self.archive_stale.update(self.archives)
+            # A crash hole (this token mismatch) in a DONE archive needs a floor
+            # too, or a later recover walk stops at the first all-known chunk and
+            # misses it. The archive max at restore is a valid pre-gap floor: no
+            # post-gap events have folded in yet. Respect a floor the cache
+            # already carried over (the once-set guard).
+            for room_id in self.archive_done:
+                if room_id in self.gap_floor:
+                    continue
+                arch = self.archives.get(room_id)
+                if not arch:
+                    continue
+                newest = max((m.ts for m in arch.values()), default=0)
+                if newest:
+                    self.gap_floor[room_id] = newest
+        # Rooms import_keys flagged while their live window still held a no-key
+        # placeholder. This runs REGARDLESS of the token match above, which is
+        # the point: import_keys saves the cache at exactly nio's loaded token,
+        # so the mismatch path never fires and would otherwise serve the holed
+        # cache. Self-clean first (a room healed since the flag was written
+        # drops out), then force a refetch of each survivor: the gap bump makes
+        # load_history re-download the live window and its merge replaces the
+        # placeholders, archive_stale makes _backfill re-walk the archive.
+        self._refetch_rooms = {
+            room_id
+            for room_id in payload.get("refetch") or []
+            if isinstance(room_id, str)
+            and self.cache_allowed(room_id)
+            and any(_is_undecryptable(m) for m in self.timelines.get(room_id, ()))
+        }
+        # Rooms a limited sync left a gap in, persisted so the hole is not
+        # forgotten. Same REGARDLESS-of-token-match reasoning as above: the
+        # normal sync-loop save (and the --verify save) aligns the cache to the
+        # new token, so the mismatch path never fires and would serve the holed
+        # cache. No placeholder filter: a gap is about missing events, not
+        # undecryptable rows, so there is nothing in the cache to test for.
+        self._gapped_rooms = {
+            room_id
+            for room_id in payload.get("gapped") or []
+            if isinstance(room_id, str) and self.cache_allowed(room_id)
+        }
+        # Both sets force a refetch the same way: the gap bump makes
+        # load_history re-download the live window, archive_stale makes
+        # _backfill re-walk. Union so a room in both is bumped once.
+        for room_id in self._refetch_rooms | self._gapped_rooms:
+            self.gap_gen[room_id] = self.gap_gen.get(room_id, 0) + 1
+            self.archive_stale.add(room_id)
 
     def _timeline_payload(self) -> dict:
         """The main cache payload (windows, reactions, archive bookkeeping;
@@ -1392,10 +1643,8 @@ class MatrixSession:
                 if not m.event_id or m.pending:
                     continue
                 old = arch.get(m.event_id)
-                if old is not None and old.body and not old.body.startswith(
-                    UNDECRYPTABLE
-                ):
-                    if m.body.startswith(UNDECRYPTABLE):
+                if old is not None and old.body and not old.undecryptable:
+                    if m.undecryptable:
                         m = replace(old, ts=m.ts, redacted_ts=m.redacted_ts or old.redacted_ts)
                     elif m.redacted_ts and not m.body:
                         m = replace(old, redacted_ts=m.redacted_ts)
@@ -1413,6 +1662,14 @@ class MatrixSession:
                 if arch.get(m.event_id) != m:
                     arch[m.event_id] = m
                     self._archive_dirty.add(room_id)
+        # A room drops out of the refetch set once its live window no longer
+        # holds a placeholder (the merge healed it), so a saved-then-reloaded
+        # cache stops forcing a pointless re-download.
+        self._refetch_rooms = {
+            room_id
+            for room_id in self._refetch_rooms
+            if any(_is_undecryptable(m) for m in self.timelines.get(room_id, ()))
+        }
         allowed = {
             room_id
             for room_id in (
@@ -1444,6 +1701,13 @@ class MatrixSession:
             },
             "archive_done": sorted(self.archive_done & allowed),
             "archive_stale": sorted(self.archive_stale & allowed),
+            "gap_floor": {
+                room_id: ts
+                for room_id, ts in self.gap_floor.items()
+                if room_id in allowed
+            },
+            "refetch": sorted(self._refetch_rooms & allowed),
+            "gapped": sorted(self._gapped_rooms & allowed),
             "reactions": {
                 room_id: {
                     target: {key: sorted(senders) for key, senders in keys.items()}
@@ -1739,6 +2003,10 @@ class MatrixSession:
             # snapshot the room right back into room_meta.
             self.client.rooms.pop(room_id, None)
             self.client.invited_rooms.pop(room_id, None)
+            # A declined (or left) room must not stay filed under a stale DM
+            # peer; a later reinvite from someone else would otherwise land in
+            # m.direct under the old peer.
+            self._direct_invites.pop(room_id, None)
             # Rejecting an invite arrives as a leave; drop the snapshot with it.
             if (self.state.get("invites") or {}).pop(room_id, None) is not None:
                 changed = True
@@ -1764,6 +2032,7 @@ class MatrixSession:
             self.gap_gen.pop(room_id, None)
             self.archive_done.discard(room_id)
             self.archive_stale.discard(room_id)
+            self.gap_floor.pop(room_id, None)
             self.history_loaded.discard(room_id)
             self._archive_dirty.discard(room_id)
             self._placeholder_rooms.discard(room_id)
@@ -1784,42 +2053,101 @@ class MatrixSession:
                         stale.remove(room_id)
                     changed = True
         for room_id, joined in rooms.items():
-            # Server truth has arrived for this room, so it is no longer a
-            # placeholder standing in for the snapshot.
-            self._placeholder_rooms.discard(room_id)
-            # A "limited" timeline means the server skipped events between
-            # the last sync and this window: the cache is missing a chunk,
-            # so the next open must refetch instead of serving the cache.
-            if getattr(getattr(joined, "timeline", None), "limited", False):
-                self.history_loaded.discard(room_id)
-                self.gap_gen[room_id] = self.gap_gen.get(room_id, 0) + 1
-                # The skipped events are missing from the archive too; the
-                # next backfill re-covers from the head (see _backfill).
-                if room_id in self.archives:
-                    self.archive_stale.add(room_id)
-            events = getattr(getattr(joined, "timeline", None), "events", []) or []
-            for ev in events:
-                ts = getattr(ev, "server_timestamp", 0) or 0
-                if ts > self.state["last_event_ts"].get(room_id, 0):
-                    self.state["last_event_ts"][room_id] = ts
-                    changed = True
-                # Track the newest event id too, so mark_read works even in
-                # rooms whose events never reach the RoomMessage callback
-                # (e.g. encrypted events we lack keys for). Timeline events
-                # arrive in stream order, so the last one wins; the timestamp
-                # is deliberately not consulted (see _on_message).
-                event_id = getattr(ev, "event_id", "")
-                if event_id:
-                    self.last_event_id[room_id] = event_id
-            if events:
-                # Any timeline event moved the in-memory cache past the disk
-                # copy (the sync callbacks already ran).
-                self._cache_dirty = True
-        if changed:
-            self._persist_recency()
+            # One malformed room must not skip the rest: a raise here would
+            # drop the "limited" gap bumps for every room after it in this
+            # response, leaving them serving a cache with a hole.
+            try:
+                # Server truth has arrived for this room, so it is no longer a
+                # placeholder standing in for the snapshot.
+                self._placeholder_rooms.discard(room_id)
+                # A "limited" timeline means the server skipped events between
+                # the last sync and this window: the cache is missing a chunk,
+                # so the next open must refetch instead of serving the cache.
+                if getattr(getattr(joined, "timeline", None), "limited", False):
+                    self.history_loaded.discard(room_id)
+                    self.gap_gen[room_id] = self.gap_gen.get(room_id, 0) + 1
+                    # Persist the gap: the in-memory bump above is lost when the
+                    # cache is then saved aligned to the new token, so the next
+                    # launch (token matching) would serve the holed cache. The
+                    # persisted set re-forces a refetch regardless (see
+                    # _restore_timelines).
+                    self._gapped_rooms.add(room_id)
+                    # The skipped events are missing from the archive too; the
+                    # next backfill re-covers from the head (see _backfill).
+                    if room_id in self.archives:
+                        self.archive_stale.add(room_id)
+                        # Record how deep the real hole reaches BEFORE this
+                        # sync's events fold into the archive: the newest ts it
+                        # holds now is the top of the old contiguous region, so
+                        # the recover walk stops there instead of at the first
+                        # all-known (folded-in) head chunk. Once per gap run, so
+                        # a second gap before recovery keeps the deeper floor
+                        # rather than raising it past the first hole. For a
+                        # partial archive too: a partial-then-done room needs a
+                        # floor for its later recover walk.
+                        if room_id not in self.gap_floor:
+                            # A debounced save during the keys_upload await can
+                            # fold this sync's post-gap events into the archive
+                            # before we reach here; excluding their event ids
+                            # keeps them from inflating the floor to the new head.
+                            post_gap = {
+                                getattr(ev, "event_id", "")
+                                for ev in (
+                                    getattr(
+                                        getattr(joined, "timeline", None),
+                                        "events",
+                                        [],
+                                    )
+                                    or []
+                                )
+                            }
+                            newest = max(
+                                (
+                                    m.ts
+                                    for eid, m in self.archives[room_id].items()
+                                    if eid not in post_gap
+                                ),
+                                default=0,
+                            )
+                            if newest:
+                                self.gap_floor[room_id] = newest
+                events = (
+                    getattr(getattr(joined, "timeline", None), "events", []) or []
+                )
+                for ev in events:
+                    ts = getattr(ev, "server_timestamp", 0) or 0
+                    if ts > self.state["last_event_ts"].get(room_id, 0):
+                        self.state["last_event_ts"][room_id] = ts
+                        changed = True
+                    # Track the newest event id too, so mark_read works even in
+                    # rooms whose events never reach the RoomMessage callback
+                    # (e.g. encrypted events we lack keys for). Timeline events
+                    # arrive in stream order, so the last one wins; the
+                    # timestamp is deliberately not consulted (see _on_message).
+                    event_id = getattr(ev, "event_id", "")
+                    if event_id:
+                        self.last_event_id[room_id] = event_id
+                if events:
+                    # Any timeline event moved the in-memory cache past the disk
+                    # copy (the sync callbacks already ran).
+                    self._cache_dirty = True
+            except Exception:
+                _log.exception("recording room timestamps failed for %s", room_id)
+        # Drain any pending debounced state even when nothing changed this tick.
+        # A leading-edge write can be suppressed (note_opening then a same-window
+        # mark_read) and would otherwise sit in memory until the next
+        # _save_state_soon or close(). A sync response lands at least once per
+        # long-poll timeout, so this bounds the staleness to one sync cycle.
+        if changed or self._state_dirty:
+            self._save_state_soon()
         self._maybe_save_timelines()
 
     async def close(self) -> None:
+        # Flush pending recency/unread state first: the _save_timelines below
+        # runs _timeline_payload/_pending_archive_writes outside its try, so a
+        # raise there would skip the flush. This write is synchronous and hits a
+        # different file (state.json), so there is no race in doing it first.
+        self._flush_state()
         for task in list(self._backfill_tasks.values()):
             task.cancel()
         # Every other background task too: left pending, one mid-flight
@@ -1872,11 +2200,18 @@ class MatrixSession:
         with no callbacks registered, so old request/cancel events don't trip
         the live handler. (The TUI needs none of this: its sync loop has been
         consuming to-device events all along.)"""
-        await self.client.sync(timeout=3000)
-        # A couple of quick syncs flush (and mark processed) any redelivered
-        # to-device events from previous runs.
-        await self.client.sync(timeout=2000)
-        await self.client.sync(timeout=2000)
+        # These syncs advance the stored token past whatever arrives; restore
+        # the cache and record each response (as the normal sync path does) so
+        # --verify does not silently consume unread messages the next launch
+        # would then skip. Restore once at the start of the CLI verify flow.
+        if not self._cache_loaded:
+            self._restore_timelines(resume=True)
+        # The first sync drains the backlog; the next two flush (and mark
+        # processed) any redelivered to-device events from previous runs.
+        for timeout in (3000, 2000, 2000):
+            resp = await self.client.sync(timeout=timeout)
+            if not isinstance(resp, SyncError):
+                self._record_room_timestamps(resp)
 
     async def begin_verification(self, confirm, announce=None, *, initiate=None):
         """Arm an emoji (SAS) verification of one of your own sessions.
@@ -2081,8 +2416,24 @@ class MatrixSession:
                 and is_active(txn)
                 and event.sender == active.get("other_user")
             ):
-                await send_raw("m.key.verification.done", {})
-                finish("verification complete; device verified", ok=True)
+                # A bare 'done' proves nothing: a homeserver or another session
+                # can send request -> done and skip the SAS entirely. Only
+                # claim success once nio has actually marked the device
+                # verified (both macs exchanged and ours confirmed), AND the
+                # verified Sas is for the device this transaction is about: a
+                # replayed txn for a different device must not borrow another
+                # device's "verified".
+                sas = self.client.key_verifications.get(txn)
+                other = getattr(sas, "other_olm_device", None)
+                if (
+                    sas is not None
+                    and sas.verified
+                    and getattr(other, "id", None) == active.get("other_device")
+                ):
+                    await send_raw("m.key.verification.done", {})
+                    finish("verification complete; device verified", ok=True)
+                else:
+                    finish("got 'done' but the device was never verified; not trusting it")
 
         async def on_accept(event) -> None:
             # Only the initiator receives an accept. nio has already run
@@ -2329,6 +2680,11 @@ class MatrixSession:
         """The plain-CLI wrapper around ``begin_verification``: runs its own
         sync loop until the handshake ends. Returns a human-readable result."""
         result, stop = await self.begin_verification(confirm, announce)
+        # This loop advances the stored token too; record what each sync
+        # delivers (restoring the cache first if prepare_verification did not)
+        # so a message arriving mid-verify is not silently skipped next launch.
+        if not self._cache_loaded:
+            self._restore_timelines(resume=True)
         try:
             while not result.done():
                 try:
@@ -2352,8 +2708,17 @@ class MatrixSession:
                     # Error responses return immediately (no long-poll); back off
                     # instead of hammering the server in a tight loop.
                     await asyncio.sleep(2)
+                else:
+                    self._record_room_timestamps(resp)
         finally:
             await stop()
+            # No force-save here: the sole caller (app._run_verify) awaits
+            # close() in its own finally, which drains any in-flight threaded
+            # write and then flushes the dirty cache. Saving here too would race
+            # a _maybe_save_timelines write already in flight on the same
+            # pid-named tmp file, the exact race close() guards against. The
+            # _record_room_timestamps calls above mark the cache dirty, so the
+            # recorded state still lands via close().
         return result.result()[1]
 
     async def own_sessions(self) -> SessionReport:
@@ -2666,6 +3031,79 @@ class MatrixSession:
 
     # --- event handling ---------------------------------------------------
 
+    def _fold_evicted(self, room_id: str, row: Message) -> None:
+        """Fold the row a full live deque is about to evict into the archive,
+        so a burst of more than TIMELINE_CAP messages between saves never loses
+        it (a redacted or undecryptable row keeps its preserved text with it).
+        setdefault only: a readable archived copy must never be clobbered. A
+        pending local echo has no server id to key on, and a cache-disallowed
+        room may not write to disk, so neither is folded. Only rooms that
+        already have an archive are folded: a never-opened room has none, and
+        _timeline_payload's own live-fold skips those too, so folding one here
+        would just grow an archive that is never persisted anyway."""
+        if (
+            row.pending
+            or not row.event_id
+            or not self.cache_allowed(room_id)
+            or room_id not in self.archives
+        ):
+            return
+        arch = self.archives[room_id]
+        arch.setdefault(row.event_id, row)
+        self._archive_dirty.add(room_id)
+
+    def _append_live(self, room: MatrixRoom, event, message: Message | None) -> None:
+        """Dedup one live event into the room's timeline and advance its
+        latest-event bookkeeping. ``message`` is the row to append when the
+        event is new, or None to move the markers without adding a row (an
+        encrypted reaction). Shared by _on_message and _on_undecryptable."""
+        timeline = self.timelines[room.room_id]
+        # The event may already be cached: as our own local echo (send()
+        # appends it), from a redelivered sync, or (for a placeholder) from a
+        # refetch that already turned it readable; do not append it twice, and
+        # never let a placeholder overwrite a healed row. The echo carries this
+        # machine's wall-clock time though, and every later merge lets cached
+        # entries win, so a skewed clock would misorder the timeline forever:
+        # adopt the server's timestamp here.
+        cached_at = next(
+            (
+                i
+                for i, m in enumerate(timeline)
+                if event.event_id and m.event_id == event.event_id
+            ),
+            None,
+        )
+        if cached_at is not None:
+            cached = timeline[cached_at]
+            if (
+                cached.undecryptable
+                and message is not None
+                and not message.undecryptable
+            ):
+                # A refetch decrypted what the cached placeholder could not:
+                # let the readable copy win, carrying over a redaction the
+                # placeholder may already hold, and adopt the server's ts.
+                timeline[cached_at] = replace(
+                    message,
+                    ts=event.server_timestamp,
+                    redacted_ts=cached.redacted_ts or message.redacted_ts,
+                )
+            elif cached.ts != event.server_timestamp:
+                timeline[cached_at] = replace(cached, ts=event.server_timestamp)
+        elif message is not None:
+            if len(timeline) == TIMELINE_CAP:
+                self._fold_evicted(room.room_id, timeline[0])
+            timeline.append(message)
+        prev = self.state["last_event_ts"].get(room.room_id, 0)
+        if event.server_timestamp > prev:
+            self.state["last_event_ts"][room.room_id] = event.server_timestamp
+        # Sync delivers events in stream order, so the latest event is simply
+        # the last one seen. Deliberately not gated on the timestamp: a remote
+        # homeserver's clock can lag ours, and a timestamp gate would then pin
+        # this to an older event and live refresh would never trigger.
+        if event.event_id:
+            self.last_event_id[room.room_id] = event.event_id
+
     async def _on_message(self, room: MatrixRoom, event: RoomMessage) -> None:
         body = getattr(event, "body", None)
         if body is None:
@@ -2682,53 +3120,162 @@ class MatrixSession:
             if quoted_sender:
                 reply_name = room.user_name(quoted_sender) or quoted_sender
         body = _clean(body)
-        timeline = self.timelines[room.room_id]
-        # The event may already be cached as our own local echo (send()
-        # appends it) or from a redelivered sync; do not append it twice. The
-        # echo carries this machine's wall-clock time though, and every later
-        # merge lets cached entries win, so a skewed clock would misorder the
-        # timeline forever: adopt the server's timestamp here.
-        cached_at = next(
-            (
-                i
-                for i, m in enumerate(timeline)
-                if event.event_id and m.event_id == event.event_id
+        thread_root, thread_count = _thread_info(event)
+        # A decrypted live event carries no legitimate server aggregation:
+        # nio only overwrites the decrypted payload's unsigned when the
+        # wrapper had a transaction_id, so otherwise the sender's plaintext
+        # m.relations count survives. A brand-new event has no real count
+        # anyway, so zero it; the relation (thread_root) stays, it is in the
+        # cleartext wrapper.
+        thread_count = 0 if getattr(event, "decrypted", False) else thread_count
+        self._append_live(
+            room,
+            event,
+            Message(
+                sender=event.sender,
+                sender_name=_clean(room.user_name(event.sender) or event.sender),
+                body=body,
+                ts=event.server_timestamp,
+                event_id=event.event_id,
+                thread_root=thread_root,
+                thread_count=thread_count,
+                reply_to=reply_to,
+                reply_name=_clean(reply_name),
+                reply_snippet=_clean(reply_snippet),
+                replaces=replaces,
+                mentions_me=self._mentions_me(event, body),
+                emote=isinstance(event, RoomMessageEmote),
+                **_media_info(event),
             ),
-            None,
         )
-        if cached_at is not None:
-            if timeline[cached_at].ts != event.server_timestamp:
-                timeline[cached_at] = replace(
-                    timeline[cached_at], ts=event.server_timestamp
-                )
-        else:
-            thread_root, thread_count = _thread_info(event)
-            timeline.append(
-                Message(
-                    sender=event.sender,
-                    sender_name=_clean(room.user_name(event.sender) or event.sender),
-                    body=body,
-                    ts=event.server_timestamp,
-                    event_id=event.event_id,
-                    thread_root=thread_root,
-                    thread_count=thread_count,
-                    reply_to=reply_to,
-                    reply_name=_clean(reply_name),
-                    reply_snippet=_clean(reply_snippet),
-                    replaces=replaces,
-                    mentions_me=self._mentions_me(event, body),
-                    **_media_info(event),
-                )
+
+    async def _on_sticker(self, room: MatrixRoom, event: StickerEvent) -> None:
+        """A live m.sticker event. It is not a RoomMessage, so the message
+        callback never sees it; build the row here (see _to_message) and
+        dedup it through the shared live path."""
+        self._append_live(room, event, self._to_message(room, event))
+
+    async def _on_invite_member(self, room: MatrixRoom, event: InviteMemberEvent) -> None:
+        """Remember a DM invite's peer so accept_invite can add the room to
+        m.direct. nio drops the is_direct flag otherwise (it keeps only the
+        inviter), and the server never writes m.direct for us."""
+        content = getattr(event, "content", {}) or {}
+        if event.state_key == self.cfg.user_id and content.get("is_direct") is True:
+            self._direct_invites[room.room_id] = event.sender
+
+    async def _on_undecryptable(self, room: MatrixRoom, event: MegolmEvent) -> None:
+        """A live timeline event nio could not decrypt. nio delivers a
+        MegolmEvent to event callbacks only on a FAILED decrypt (a decryptable
+        event arrives already decrypted as a RoomMessage, handled above), so
+        this never shadows a readable message. Mirror the placeholder
+        _to_message builds for a fetched undecryptable event, so the open room
+        shows a row instead of nothing until the key arrives (see
+        _on_room_key)."""
+        content = (getattr(event, "source", {}) or {}).get("content", {}) or {}
+        relates = content.get("m.relates_to") or {}
+        if isinstance(relates, dict) and relates.get("rel_type") == "m.annotation":
+            # An encrypted reaction is fully legible: the spec keeps the whole
+            # m.relates_to in the cleartext wrapper. Record the vote and add no
+            # row (reactions render as a badge), moving last_event_id so the
+            # open room repaints, exactly as _on_reaction does.
+            self._note_reaction(
+                room.room_id,
+                event.event_id,
+                event.sender,
+                relates.get("event_id") or "",
+                relates.get("key") or "",
             )
-        prev = self.state["last_event_ts"].get(room.room_id, 0)
-        if event.server_timestamp > prev:
-            self.state["last_event_ts"][room.room_id] = event.server_timestamp
-        # Sync delivers events in stream order, so the latest event is simply
-        # the last one seen. Deliberately not gated on the timestamp: a remote
-        # homeserver's clock can lag ours, and a timestamp gate would then pin
-        # this to an older event and live refresh would never trigger.
-        if event.event_id:
-            self.last_event_id[room.room_id] = event.event_id
+            if event.event_id:
+                self.last_event_id[room.room_id] = event.event_id
+            return
+        thread_root, _count = _thread_info(event)
+        self._append_live(
+            room,
+            event,
+            Message(
+                sender=event.sender,
+                sender_name=_clean(room.user_name(event.sender) or event.sender),
+                body=NO_KEY_BODY,
+                ts=event.server_timestamp,
+                event_id=event.event_id,
+                thread_root=thread_root,
+                replaces=_edit_target(event),
+                mentions_me=False,
+                undecryptable=True,
+                session_id=getattr(event, "session_id", "") or "",
+            ),
+        )
+
+    async def _on_room_key(self, event) -> None:
+        """A direct ``m.room_key`` Megolm session arrived to-device (nio stores
+        the session before this runs). If the room holds an undecryptable
+        placeholder waiting on THIS session, reuse the --import-keys refetch
+        machinery so the next history load decrypts it with the new key. A room
+        with no matching placeholder is left alone: a direct m.room_key only
+        decrypts from its session onward, so a key that unlocks nothing cached
+        must not trigger a full head-to-start archive re-walk (busy rooms rotate
+        sessions often, and pre-login history leaves permanent placeholders).
+        Deletes no rows and requests no keys; additive to the verification
+        flow's own to-device callbacks.
+
+        Only a direct key triggers this in practice: nio's
+        _should_accept_forward rejects any forwarded session not in
+        outgoing_key_requests, and matrixcli never calls request_room_key, so a
+        ForwardedRoomKeyEvent never arrives. Its subclass registration is kept
+        anyway: harmless, and correct if that ever changes.
+
+        Registered WITHOUT the guarded() wrapper the event callbacks use, so the
+        whole body is wrapped here. nio runs to-device callbacks unguarded and
+        AFTER it has saved the sync token, so one raise would abort _handle_sync
+        and silently drop that sync's timeline events."""
+        try:
+            room_id = getattr(event, "room_id", "")
+            if not room_id:
+                return
+            sid = getattr(event, "session_id", "")
+            timeline = self.timelines.get(room_id) or ()
+            archive = self.archives.get(room_id) or {}
+            live_hole = any(
+                m.undecryptable and m.session_id == sid for m in timeline
+            )
+            archive_hole = any(
+                m.undecryptable and m.session_id == sid for m in archive.values()
+            )
+            if not (live_hole or archive_hole):
+                # The key is for a session nothing cached is waiting on: either
+                # messages nio now decrypts live, or history above a placeholder
+                # locked to a different session. Nothing here heals, so stay put.
+                return
+            self._refetch_rooms.add(room_id)
+            self.history_loaded.discard(room_id)
+            self.gap_gen[room_id] = self.gap_gen.get(room_id, 0) + 1
+            self.archive_stale.add(room_id)
+            if archive_hole:
+                # Mirror import_keys: archive_stale alone gives _backfill a
+                # recover walk that stops at the first all-known chunk, so a
+                # placeholder below the head chunk never heals. Drop archive_done
+                # and the depth token too, so _backfill re-walks from the head
+                # and its placeholder-replacement branch reaches deep
+                # placeholders. A room with a permanent placeholder re-walks on
+                # each key for it, but per-room key arrivals are infrequent.
+                # Narrow race (same as import_keys in-app): a non-stale _backfill
+                # already running can re-set archive_tokens / re-add archive_done
+                # from its next chunk, so a placeholder above its current depth
+                # outside the live window may miss this heal until the next pass.
+                self.archive_done.discard(room_id)
+                self.archive_tokens.pop(room_id, None)
+            # The open room's live-refresh is gated on last_event_id, which a
+            # to-device key never moves; flag the screen to refetch this sync
+            # tick instead of waiting for the next message or a relaunch.
+            self._heal_refetch.add(room_id)
+        except Exception:
+            # Unguarded by nio (see docstring): a raise here propagates into
+            # _handle_sync after the token was saved and drops this sync's
+            # timeline. Swallow and log so one bad to-device event cannot kill
+            # the sync.
+            _log.exception(
+                "room-key handler failed for %s", getattr(event, "room_id", "")
+            )
 
     def _mentions_me(self, event, body: str) -> bool:
         """Whether an event names this account: the structured m.mentions list
@@ -2738,21 +3285,49 @@ class MatrixSession:
         if event.sender == self.cfg.user_id:
             return False
         content = (getattr(event, "source", {}) or {}).get("content", {}) or {}
+        # An m.replace edit lists only NEWLY added mentions at the top level
+        # (Element sends {}); the authoritative full set is in m.new_content.
+        # Prefer it so a typo-fix of a message that pinged us keeps the ping.
+        if _edit_target(event):
+            new_content = content.get("m.new_content")
+            if isinstance(new_content, dict) and isinstance(
+                new_content.get("m.mentions"), dict
+            ):
+                content = new_content
         mentions = content.get("m.mentions")
         if isinstance(mentions, dict):
+            # Intentional mentions are authoritative: a sender that set them
+            # and did not name us is NOT pinging us, so there is no body
+            # fallback here. An @room notice counts for everyone.
             ids = mentions.get("user_ids")
             if isinstance(ids, list) and self.cfg.user_id in ids:
                 return True
+            return mentions.get("room") is True
+        # Legacy fallback for clients that never set m.mentions: our mxid
+        # anywhere, or our display name at a word boundary (so "sam" does not
+        # ping inside "sample").
         folded = (body or "").casefold()
         if self.cfg.user_id.casefold() in folded:
             return True
         name = (self.my_name or "").casefold()
-        return bool(name) and name != self.cfg.user_id.casefold() and name in folded
+        if not name or name == self.cfg.user_id.casefold():
+            return False
+        return re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", folded) is not None
 
     def _note_reaction(
         self, room_id: str, event_id: str, sender: str, target: str, key: str
     ) -> None:
         """Record one m.reaction into the per-message aggregates."""
+        # target and key come straight from a sender-controlled m.relates_to
+        # (cleartext even on encrypted reactions), so they can be any JSON. A
+        # non-str target is an unhashable dict key that would raise out of
+        # setdefault below; coerce key, drop the row on a bad target. Guarded
+        # here so every caller (live _on_reaction and the undecryptable branch
+        # in _to_message) is covered.
+        if not isinstance(target, str):
+            return
+        if not isinstance(key, str):
+            key = str(key)
         key = _reaction_key(key)
         if not (room_id and event_id and sender and target and key):
             return
@@ -2851,6 +3426,23 @@ class MatrixSession:
             arch[target] = replace(m, redacted_ts=ts)
             self._archive_dirty.add(room_id)
             self._cache_dirty = True
+
+    def cached_message(self, room_id: str, event_id: str) -> Message | None:
+        """The cached copy of one event, from the live timeline or the
+        archive, or None. Lets a reply row tell a deleted target apart and an
+        outgoing reply find its target's sender."""
+        if not event_id:
+            return None
+        for m in self.timelines.get(room_id, ()):
+            if m.event_id == event_id:
+                return m
+        arch = self.archives.get(room_id)
+        return arch.get(event_id) if arch else None
+
+    def is_redacted(self, room_id: str, event_id: str) -> bool:
+        """Whether a cached copy of this event is flagged deleted."""
+        m = self.cached_message(room_id, event_id)
+        return bool(m and m.redacted_ts)
 
     async def _refresh_direct_map(self) -> None:
         """Fetch the ``m.direct`` account-data event to learn which rooms are
@@ -3327,6 +3919,16 @@ class MatrixSession:
                 "title": _clean(getattr(room, "display_name", "")) or rid,
                 "inviter": getattr(room, "inviter", None) or "",
             }
+            # Persist the is_direct peer (learned in _on_invite_member) so a DM
+            # invite accepted after a relaunch still updates m.direct; carry a
+            # previously persisted peer forward if the live run has not re-seen
+            # the invite membership yet, so refreshing never drops it.
+            peer = self._direct_invites.get(rid)
+            if not peer:
+                prev = stored.get(rid)
+                peer = prev.get("direct_peer") if isinstance(prev, dict) else None
+            if peer:
+                snap["direct_peer"] = peer
             if stored.get(rid) != snap:
                 stored[rid] = snap
                 changed = True
@@ -3366,11 +3968,100 @@ class MatrixSession:
         if isinstance(resp, JoinError):
             return False, f"could not join: {resp.message}"
         self.client.invited_rooms.pop(room_id, None)
+        # A DM invite: record the room in m.direct ourselves (the server never
+        # does it for us). The peer is in _direct_invites when we saw the invite
+        # live this run, else in the persisted snapshot (it survives a relaunch,
+        # unlike the in-memory dict). Read the snapshot BEFORE the pop clears it.
+        snap = (self.state.get("invites") or {}).get(room_id)
+        peer = self._direct_invites.pop(room_id, None)
+        if not peer and isinstance(snap, dict):
+            peer = snap.get("direct_peer")
         # The snapshot outlives the sync's copy, so it has to be cleared too
         # or the accepted invite would come back on the next launch.
         if (self.state.get("invites") or {}).pop(room_id, None) is not None:
             self._persist_recency()
+        if peer:
+            # Best-effort and off the hot path: _add_direct can await up to 30s
+            # of HTTP, which must not hold up the "invitation accepted" toast.
+            task = asyncio.ensure_future(self._add_direct(room_id, peer))
+            self._direct_tasks.add(task)
+            task.add_done_callback(self._direct_tasks.discard)
         return True, "invitation accepted"
+
+    async def _add_direct(self, room_id: str, peer: str) -> None:
+        """Add ``room_id`` to the m.direct account-data map under ``peer`` and
+        reflect it in direct_by_room. Merges into the current map (fetched like
+        _refresh_direct_map) so a concurrent entry is not clobbered; nio has no
+        typed call, so it is raw HTTP."""
+        url = (
+            f"{self.cfg.homeserver}/_matrix/client/v3/user/"
+            f"{quote(self.cfg.user_id, safe='')}/account_data/m.direct"
+        )
+        headers = {"Authorization": f"Bearer {self.client.access_token}"}
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with aiohttp.ClientSession(timeout=timeout) as http:
+                async with http.get(url, headers=headers, allow_redirects=False) as r:
+                    status = r.status
+                    data = await r.json() if status == 200 else None
+                # Only PUT a map built on a trusted base, or we risk clobbering
+                # every DM mapping on the account. A 200 dict body is the real
+                # map to merge into; a 404 means there is no m.direct yet, so an
+                # empty base is safe to create. Any other status (500/502/429),
+                # a network error, or a non-dict 200 body: bail without PUTting.
+                if status == 200 and isinstance(data, dict):
+                    direct: dict = data
+                elif status == 404:
+                    direct = {}
+                else:
+                    return
+                rooms = direct.get(peer)
+                rooms = (
+                    [r for r in rooms if isinstance(r, str)]
+                    if isinstance(rooms, list)
+                    else []
+                )
+                if room_id not in rooms:
+                    rooms.append(room_id)
+                direct[peer] = rooms
+                async with http.put(
+                    url, headers=headers, json=direct, allow_redirects=False
+                ) as r:
+                    if r.status != 200:
+                        return
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            return
+        self.direct_by_room[room_id] = peer
+
+    async def reject_invite(self, room_id: str) -> tuple[bool, str]:
+        """Decline an invite: room_leave on an invited room rejects it. The
+        invite is dropped locally right away, like accept_invite does."""
+        try:
+            resp = await self.client.room_leave(room_id)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            return False, f"could not decline: {type(exc).__name__}"
+        if isinstance(resp, RoomLeaveError):
+            return False, f"could not decline: {resp.message}"
+        self.client.invited_rooms.pop(room_id, None)
+        self._direct_invites.pop(room_id, None)
+        if (self.state.get("invites") or {}).pop(room_id, None) is not None:
+            self._persist_recency()
+        return True, "invitation declined"
+
+    async def leave_room(self, room_id: str) -> tuple[bool, str]:
+        """Leave a joined room. The membership change comes back through the
+        next sync (which purges the cache, see _record_room_timestamps); drop
+        the local room now so the dashboard reflects it immediately."""
+        try:
+            resp = await self.client.room_leave(room_id)
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            return False, f"could not leave: {type(exc).__name__}"
+        if isinstance(resp, RoomLeaveError):
+            return False, f"could not leave: {resp.message}"
+        self.client.rooms.pop(room_id, None)
+        if (self.state.get("room_meta") or {}).pop(room_id, None) is not None:
+            self._persist_recency()
+        return True, "left room"
 
     async def set_favourite(self, room_id: str, favourite: bool) -> bool:
         """Add or remove the m.favourite tag on a room via the tag API (nio has
@@ -3532,10 +4223,12 @@ class MatrixSession:
                 noted_room, target, key, sender = noted
                 self._drop_reaction_vote(noted_room, target, key, sender)
                 return None
-            # Only a deleted *message* gets a tombstone. Removing a reaction
-            # redacts an event too, and the timeline never showed that one, so
-            # marking it would invent a deletion the user cannot have seen.
-            if event.type not in ("m.room.message", "m.room.encrypted"):
+            # Only a deleted message or sticker gets a tombstone. Removing a
+            # reaction redacts an event too, and the timeline never showed that
+            # one, so marking it would invent a deletion the user cannot have
+            # seen. A sticker redacted while away must tombstone on refetch, not
+            # vanish, so m.sticker is in the list.
+            if event.type not in ("m.room.message", "m.room.encrypted", "m.sticker"):
                 return None
             # Same for a deleted edit: it retracts the rewrite, and the edit
             # never rendered as its own row (recognizable where the room
@@ -3571,8 +4264,13 @@ class MatrixSession:
         # the most recent one, in full, under unsigned. Using it means an old
         # message shows its current text even when the edit event itself is far
         # outside the fetched history window.
-        unsigned = (getattr(event, "source", {}) or {}).get("unsigned") or {}
-        relations = unsigned.get("m.relations") or {}
+        # Sender-controlled: nio's decrypted schema fixes only type and
+        # content, so unsigned (and m.relations under it) can be any JSON. A
+        # bare .get on a str would raise straight out of load_history.
+        unsigned = (getattr(event, "source", {}) or {}).get("unsigned")
+        unsigned = unsigned if isinstance(unsigned, dict) else {}
+        relations = unsigned.get("m.relations")
+        relations = relations if isinstance(relations, dict) else {}
         bundled = relations.get("m.replace") if follow_bundle else None
         if isinstance(event, MegolmEvent):
             try:
@@ -3583,9 +4281,43 @@ class MatrixSession:
                 # that signals tampering; the two must not look identical.
                 decrypt_error = exc
             else:
-                root, count = _thread_info(event)
+                # The decrypted event's m.relates_to is a legitimate copy, so
+                # fall back to its thread_root; but its unsigned m.relations is
+                # sender-controlled plaintext, so never let a count from inside
+                # the ciphertext win. Only the wrapper's server-aggregated
+                # count (read above, before decryption) is trusted.
+                root, _count = _thread_info(event)
                 thread_root = thread_root or root
-                thread_count = max(thread_count, count)
+        if isinstance(event, StickerEvent):
+            # Not a RoomMessage, so without this a sticker would render nothing.
+            # Its mxc is treated like an image attachment, with the body/alt-text
+            # as the label and a flag so the row reads "sticker". Handled AFTER
+            # the decrypt block so an encrypted sticker fetched via /relations (a
+            # MegolmEvent until decrypted just above) is not dropped. thread_root
+            # and reply_to carry its relations, so a thread sticker stays in the
+            # thread and never anchors m.fully_read in the main timeline.
+            name = room.user_name(event.sender) if room else event.sender
+            content = getattr(event, "content", {}) or {}
+            info = content.get("info") if isinstance(content, dict) else {}
+            info = info if isinstance(info, dict) else {}
+            size = info.get("size", 0)
+            if not isinstance(size, int) or isinstance(size, bool):
+                size = 0
+            body = _clean(event.body or "sticker")
+            return Message(
+                sender=event.sender,
+                sender_name=_clean(name or event.sender),
+                body=body,
+                ts=event.server_timestamp,
+                event_id=event.event_id,
+                sticker=True,
+                media_url=event.url or "",
+                media_name=body,
+                media_size=size,
+                media_mime=_clean(info.get("mimetype")),
+                thread_root=thread_root,
+                reply_to=_reply_target(event),
+            )
         if isinstance(event, ReactionEvent):
             # Arrived plaintext or just decrypted from the Megolm wrapper:
             # record it and drop it. Reactions render as a badge on their
@@ -3599,6 +4331,8 @@ class MatrixSession:
                 event.key,
             )
             return None
+        undecryptable = False  # set only when body becomes a no-key placeholder
+        session_id = ""  # the Megolm session a placeholder waits on
         if isinstance(event, RoomMessage):
             name = room.user_name(event.sender) if room else event.sender
             body = getattr(event, "body", None)
@@ -3628,9 +4362,17 @@ class MatrixSession:
             if decrypt_error is not None:
                 body = f"[encrypted: could not decrypt ({_clean(str(decrypt_error))})]"
             else:
-                body = "[encrypted: no key for this message]"
+                body = NO_KEY_BODY
+            undecryptable = True
+            # Decrypt failed, so event is still the MegolmEvent: record the
+            # session so _on_room_key heals this row only on a matching key.
+            session_id = getattr(event, "session_id", "") or ""
         else:
             return None
+        # An unknown msgtype can carry a non-string body (e.g. an int in
+        # content.body); the edit/reply helpers below call body.startswith.
+        if not isinstance(body, str):
+            body = str(body)
         if replaces:
             body = _edit_body(event, body)
         reply_to = "" if replaces else _reply_target(event)
@@ -3656,8 +4398,12 @@ class MatrixSession:
                 edited_ts = newest.ts
                 # An edit we hold no key for must not displace text we can
                 # read; the marker still says a newer version exists.
-                if not newest.body.startswith(UNDECRYPTABLE):
+                if not newest.undecryptable:
                     original_body, body = body, newest.body
+                    # The readable edit text is now the body, so the row is no
+                    # longer a placeholder even if the original was unreadable.
+                    undecryptable = False
+                    session_id = ""
         return Message(
             sender=event.sender,
             sender_name=_clean(name or event.sender),
@@ -3673,6 +4419,9 @@ class MatrixSession:
             edited_ts=edited_ts,
             original_body=original_body,
             mentions_me=self._mentions_me(event, body),
+            emote=isinstance(event, RoomMessageEmote),
+            undecryptable=undecryptable,
+            session_id=session_id,
             **_media_info(event),
         )
 
@@ -3780,13 +4529,13 @@ class MatrixSession:
             server = merged.get(key)
             if (
                 server is not None
-                and m.body.startswith(UNDECRYPTABLE)
-                and not server.body.startswith(UNDECRYPTABLE)
+                and m.undecryptable
+                and not server.undecryptable
             ):
-                # Keys arrived since this placeholder was cached (live
-                # key-share, not --import-keys, which clears the cache): the
-                # fresh fetch decrypted what the cached copy could not, so
-                # for once the server copy wins outright.
+                # Keys arrived since this placeholder was cached (a live
+                # key-share, or --import-keys, which stales the room to force
+                # this refetch): the fresh fetch decrypted what the cached copy
+                # could not, so for once the server copy wins outright.
                 continue
             if server is not None and server.redacted_ts and not m.redacted_ts:
                 # The server says this one was deleted while we were away.
@@ -3804,13 +4553,19 @@ class MatrixSession:
         # Write the merged history back into the in-memory timeline so the next
         # open (and the live-refresh path) does not refetch and re-decrypt the
         # same events from the server. The deque caps it at TIMELINE_CAP.
+        # history is sorted oldest-first, so the rows past the cap are the ones
+        # extend() is about to drop off the front. Fold them into the archive
+        # first (an opened room warrants one), or a dropped redacted/placeholder
+        # row would lose its preserved text from both the window and disk.
+        overflow = history[:-TIMELINE_CAP]
+        if overflow:
+            self.archives.setdefault(room_id, {})
+            for m in overflow:
+                self._fold_evicted(room_id, m)
         timeline = self.timelines[room_id]
         timeline.clear()
         timeline.extend(history)
-        # Freshly fetched (and possibly freshly decrypted) content is worth
-        # having on disk; still debounced, a burst of first opens batches up.
         self._cache_dirty = True
-        self._maybe_save_timelines()
         # A limited sync that landed while the fetch above was in flight
         # discarded history_loaded for a reason: the window just merged was
         # anchored at the pre-gap token and cannot contain the skipped
@@ -3818,6 +4573,15 @@ class MatrixSession:
         # it off and let the next refresh refetch.
         if self.gap_gen.get(room_id, 0) == gen:
             self.history_loaded.add(room_id)
+            # This fetch covered the gap a limited sync left, so the room stops
+            # being re-bumped on the next launch. Only on the success path:
+            # a network failure returned above without re-adding history_loaded.
+            self._gapped_rooms.discard(room_id)
+        # Freshly fetched (and possibly freshly decrypted) content is worth
+        # having on disk; still debounced, a burst of first opens batches up.
+        # Saved AFTER clearing the covered gap so the snapshot persists the
+        # cleaned set; saving first would re-bump the room for one extra launch.
+        self._maybe_save_timelines()
         return window(history)
 
     def _fetch_members(self, room_id: str) -> None:
@@ -3958,14 +4722,25 @@ class MatrixSession:
         self.pagination_done.pop(room_id, None)
         self._archive_served.pop(room_id, None)
 
-    async def load_older(self, room_id: str, limit: int = HISTORY_LIMIT) -> list[Message] | None:
+    async def load_older(
+        self,
+        room_id: str,
+        limit: int = HISTORY_LIMIT,
+        before_ts: int | None = None,
+    ) -> list[Message] | None:
         """The next batch of history older than what has been fetched so far,
         oldest first. Returns [] once the room's very first event has been
         reached, and None on a failed request: the two must stay distinct, or
         one transient network error would masquerade as "beginning of history"
         and stop back-pagination for the rest of the visit. The position is
         tracked per room; the first call continues from where load_history's
-        initial window ended, so repeated calls walk arbitrarily far back."""
+        initial window ended, so repeated calls walk arbitrarily far back.
+
+        ``before_ts`` is the ts of the oldest row already on screen: when the
+        archive overlaps the live window (every save folds the window in), the
+        newest archived rows duplicate what is already displayed, so the first
+        archive serve would hand back only already-known rows. Seeding the
+        served count to that overlap makes the first batch genuinely older."""
         if self.pagination_done.get(room_id):
             return []
         # Serve scroll-up from the local archive first: deep history becomes
@@ -3977,6 +4752,14 @@ class MatrixSession:
         if arch:
             rows = sorted(arch.values(), key=lambda m: (m.ts, m.event_id))
             served = self._archive_served.get(room_id, 0)
+            if before_ts is not None and served == 0:
+                # First archive serve this visit: skip the newest rows that are
+                # the live window already on screen. Strict (ts > the oldest
+                # shown): the oldest shown row itself, and any off-screen archive
+                # row sharing its exact millisecond, stay servable, and the
+                # _fetch_older known-filter dedupes the one already displayed.
+                served = sum(1 for m in rows if m.ts > before_ts)
+                self._archive_served[room_id] = served
             end_idx = len(rows) - served
             if end_idx > 0:
                 batch = rows[max(0, end_idx - limit):end_idx]
@@ -4112,9 +4895,18 @@ class MatrixSession:
         instead of re-descending history it already holds."""
         async with self._backfill_gate:
             self.backfill_active = room_id
+            # The gap generation as of now: if a NEW gap bumps it mid-walk, the
+            # completion paths below must keep archive_stale / the floor set so
+            # the next walk re-covers the new hole instead of discarding it.
+            gen0 = self.gap_gen.get(room_id, 0)
             arch = self.archives.setdefault(room_id, {})
             stale = room_id in self.archive_stale
             recover = stale and room_id in self.archive_done
+            # The gap floor only steers a recover walk; drop a leftover one so
+            # a non-recover walk (e.g. a key-stale re-walk that discarded
+            # archive_done) never carries a stale floor.
+            if not recover:
+                self.gap_floor.pop(room_id, None)
             # The depth a partial archive was last walked to, held back until
             # the hole at the new end is covered: with it in hand the walk can
             # skip straight past the region it already has, and an interrupted
@@ -4136,48 +4928,96 @@ class MatrixSession:
                         limit=100,
                     )
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                    self._backfill_failed_at[room_id] = time.monotonic()
                     return  # resumes from the persisted token next open
                 if isinstance(resp, RoomMessagesError):
+                    self._backfill_failed_at[room_id] = time.monotonic()
                     return
                 chunk = resp.chunk or []
                 seen = fresh = 0
+                chunk_min_ts = None
                 for event in chunk:
                     msg = self._to_message(room, event)
                     if msg is None or not msg.event_id:
                         continue
                     seen += 1
-                    if msg.event_id not in arch:
+                    if chunk_min_ts is None or msg.ts < chunk_min_ts:
+                        chunk_min_ts = msg.ts
+                    old = arch.get(msg.event_id)
+                    if old is None:
                         fresh += 1
                         # setdefault semantics on purpose: an archived copy
                         # may hold decrypted text or a redaction body that a
                         # refetch cannot reproduce; never overwrite it here.
                         arch[msg.event_id] = msg
+                    elif old.undecryptable and not msg.undecryptable:
+                        # The archived copy is a no-key placeholder and this
+                        # refetch decrypted it (e.g. after --import-keys). Let
+                        # the readable copy win, mirroring load_history, but
+                        # carry over a redaction the server copy no longer has.
+                        if old.redacted_ts and not msg.redacted_ts:
+                            msg = replace(msg, redacted_ts=old.redacted_ts)
+                        arch[msg.event_id] = msg
+                        fresh += 1
                 self._cache_dirty = True
                 if fresh:
                     self._archive_dirty.add(room_id)
                 end = getattr(resp, "end", None)
+                if end == start:
+                    # The server handed back the same token it was given: it is
+                    # not advancing (broken or hostile). Treat as exhausted so a
+                    # recover-descend above the floor cannot spin forever holding
+                    # the gate; falls into the no-end path below (mark done/clear).
+                    end = None
                 # A done room's token is meaningless (there is nothing below
                 # to resume from), and a walk covering a hole above a partial
                 # archive must not shrink that archive's resume depth either.
                 if end and not recover and not deep:
                     self.archive_tokens[room_id] = end
-                    self.archive_stale.discard(room_id)
+                    # A fresh walk clears the stale flag as it descends; a gap
+                    # that bumped gap_gen mid-walk keeps it set for a re-walk.
+                    if self.gap_gen.get(room_id, 0) == gen0:
+                        self.archive_stale.discard(room_id)
                 if not end or not chunk:
                     self.archive_done.add(room_id)
-                    self.archive_stale.discard(room_id)
+                    # Only clear stale/floor if no new gap arrived since the walk
+                    # began; otherwise leave them so the next walk covers it.
+                    if self.gap_gen.get(room_id, 0) == gen0:
+                        self.archive_stale.discard(room_id)
+                        self.gap_floor.pop(room_id, None)
                     self._maybe_save_timelines()
                     return
                 if seen and not fresh:
                     # Reached already-archived territory: the hole above is
                     # covered and everything below it was contiguous already.
                     if recover:
-                        self.archive_stale.discard(room_id)
+                        floor = self.gap_floor.get(room_id)
+                        if (
+                            floor is not None
+                            and chunk_min_ts is not None
+                            and chunk_min_ts > floor
+                        ):
+                            # All-known, but still ABOVE the floor: this is the
+                            # folded-in post-gap window, and the real hole is
+                            # below it. Keep descending (bounded: each page is
+                            # older, so the walk reaches ts <= floor, the old
+                            # contiguous head, or the room's start).
+                            start = end
+                            self._maybe_save_timelines()
+                            await asyncio.sleep(0.5)
+                            continue
+                        # Reached the floor (hole covered). Keep stale/floor if a
+                        # new gap bumped gap_gen mid-walk, for a re-walk.
+                        if self.gap_gen.get(room_id, 0) == gen0:
+                            self.archive_stale.discard(room_id)
+                            self.gap_floor.pop(room_id, None)
                         self._maybe_save_timelines()
                         return
                     if deep:
                         # Same, except this archive never reached the room's
                         # start: carry on from its old depth, not from here.
-                        self.archive_stale.discard(room_id)
+                        if self.gap_gen.get(room_id, 0) == gen0:
+                            self.archive_stale.discard(room_id)
                         start, deep = deep, ""
                         self._maybe_save_timelines()
                         await asyncio.sleep(0.5)
@@ -4186,6 +5026,66 @@ class MatrixSession:
                 self._maybe_save_timelines()
                 await asyncio.sleep(0.5)  # be gentle with a loaded homeserver
 
+    async def _fetch_relations(
+        self,
+        room_id: str,
+        event_id: str,
+        rel_type: str,
+        limit: int,
+        timeout_s: int = 15,
+        max_pages: int = 10,
+    ) -> list:
+        """Every raw relation event of one event, following the /relations
+        next_batch token across pages (the endpoint caps a page at ``limit``,
+        so a long thread or edit chain spans several). Stops when the token
+        runs out, max_pages is hit (a guard against a pathological chain), or
+        an overall time budget is spent. A network/JSON error or the deadline
+        on a later page returns the earlier pages gathered so far (a first-page
+        failure returns []); callers fall back to cache on []."""
+        base = (
+            f"{self.cfg.homeserver}/_matrix/client/v1/rooms/"
+            f"{quote(room_id, safe='')}"
+            f"/relations/{quote(event_id, safe='')}/{rel_type}"
+        )
+        headers = {"Authorization": f"Bearer {self.client.access_token}"}
+        out: list = []
+        from_token = ""
+        # One overall budget for the whole walk. The per-request timeout times
+        # the page cap would otherwise let a slow server stall this behind the
+        # edit-history or thread popup for timeout_s * max_pages (~100s+); stop
+        # starting new pages past the deadline and return what we have.
+        deadline = time.monotonic() + 18.0
+        try:
+            timeout = aiohttp.ClientTimeout(total=timeout_s)
+            async with aiohttp.ClientSession(timeout=timeout) as http:
+                for _ in range(max_pages):
+                    if time.monotonic() > deadline:
+                        break
+                    url = f"{base}?dir=b&limit={int(limit)}"
+                    if from_token:
+                        url += f"&from={quote(from_token, safe='')}"
+                    async with http.get(
+                        url, headers=headers, allow_redirects=False
+                    ) as r:
+                        if r.status != 200:
+                            break
+                        data = await r.json()
+                    # A hostile or buggy server can return anything here: a
+                    # non-dict body, a non-list chunk, or a non-string
+                    # next_batch (which would crash quote() uncaught out of a
+                    # bare worker). Treat each as "stop cleanly".
+                    if not isinstance(data, dict):
+                        break
+                    chunk = data.get("chunk")
+                    out.extend(chunk if isinstance(chunk, list) else [])
+                    tok = data.get("next_batch")
+                    from_token = tok if isinstance(tok, str) else ""
+                    if not from_token:
+                        break
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            pass
+        return out
+
     async def load_thread(self, room_id: str, root: Message, limit: int = 200) -> list[Message]:
         """A thread's replies, oldest first, with the root prepended. Fetched
         from the /relations endpoint over raw HTTP (nio has no typed call for
@@ -4193,23 +5093,9 @@ class MatrixSession:
         back to whatever replies the local timeline cache holds if the request
         fails; cached entries also win on merge, as they may be decrypted."""
         room = self.client.rooms.get(room_id)
-        url = (
-            f"{self.cfg.homeserver}/_matrix/client/v1/rooms/"
-            f"{quote(room_id, safe='')}"
-            f"/relations/{quote(root.event_id, safe='')}/m.thread"
-            f"?dir=b&limit={int(limit)}"
+        chunk = await self._fetch_relations(
+            room_id, root.event_id, "m.thread", limit
         )
-        headers = {"Authorization": f"Bearer {self.client.access_token}"}
-        chunk: list = []
-        try:
-            timeout = aiohttp.ClientTimeout(total=15)
-            async with aiohttp.ClientSession(timeout=timeout) as http:
-                async with http.get(url, headers=headers, allow_redirects=False) as r:
-                    if r.status == 200:
-                        data = await r.json()
-                        chunk = data.get("chunk", []) or []
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-            pass
 
         fetched: list[Message] = []
         for source in chunk:
@@ -4240,8 +5126,8 @@ class MatrixSession:
             server = merged.get(m.event_id)
             if (
                 server is not None
-                and m.body.startswith(UNDECRYPTABLE)
-                and not server.body.startswith(UNDECRYPTABLE)
+                and m.undecryptable
+                and not server.undecryptable
             ):
                 # Same rule as load_history's merge: a placeholder cached
                 # before the keys arrived must not displace the copy this
@@ -4253,9 +5139,7 @@ class MatrixSession:
                 # _to_message folded in, or a deletion we were away for.
                 # Without this the thread view would show a reply's pre-edit
                 # text while the main timeline shows the current one.
-                if server.edited_ts > m.edited_ts and not server.body.startswith(
-                    UNDECRYPTABLE
-                ):
+                if server.edited_ts > m.edited_ts and not server.undecryptable:
                     m = replace(
                         m,
                         body=server.body,
@@ -4287,41 +5171,52 @@ class MatrixSession:
         falls back to the two versions folded into the message itself when the
         request fails."""
         room = self.client.rooms.get(room_id)
-        url = (
-            f"{self.cfg.homeserver}/_matrix/client/v1/rooms/"
-            f"{quote(room_id, safe='')}"
-            f"/relations/{quote(message.event_id, safe='')}/m.replace"
-            f"?dir=b&limit=50"
-        )
-        headers = {"Authorization": f"Bearer {self.client.access_token}"}
         chunk: list = []
         # A deleted message has no server-side content left to ask about, so
         # what we still hold locally is the whole history there is.
         if not message.redacted_ts:
-            try:
-                # Bounded: this backs a popup the user is waiting in front of.
-                timeout = aiohttp.ClientTimeout(total=10)
-                async with aiohttp.ClientSession(timeout=timeout) as http:
-                    async with http.get(
-                        url, headers=headers, allow_redirects=False
-                    ) as r:
-                        if r.status == 200:
-                            data = await r.json()
-                            chunk = data.get("chunk", []) or []
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-                pass
+            chunk = await self._fetch_relations(
+                room_id, message.event_id, "m.replace", 50, timeout_s=10
+            )
 
         versions: dict[str, Message] = {}
+        # Locally cached edit rows first: when the target is deleted (or the
+        # fetch failed) the server returns nothing, but the cache still holds
+        # every version, retracted ones included, that the popup should show.
+        cached = list(self.timelines.get(room_id) or ())
+        arch = self.archives.get(room_id)
+        if arch:
+            cached += list(arch.values())
+        for m in cached:
+            if (
+                m.event_id
+                and m.replaces == message.event_id
+                and m.sender == message.sender
+            ):
+                versions.setdefault(m.event_id, m)
         for source in chunk:
             edit = self._to_message(room, Event.parse_event(source))
             # Only replacements of this message, and only from its own sender:
             # anyone in the room may send an m.replace pointing at it, but the
-            # server ignores the ones that are not the sender's own.
+            # server ignores the ones that are not the sender's own. The server
+            # copy is authoritative, so it overwrites any cached row of the
+            # same edit.
             if (
                 edit is not None
                 and edit.replaces == message.event_id
                 and edit.sender == message.sender
             ):
+                prev = versions.get(edit.event_id)
+                if (
+                    prev is not None
+                    and edit.undecryptable
+                    and not prev.undecryptable
+                ):
+                    # The server copy of this edit came back as a no-key
+                    # placeholder (e.g. after a store reset) while the cache
+                    # still holds the readable text; a refetch cannot reproduce
+                    # it, so keep the readable one (as _timeline_payload does).
+                    continue
                 versions[edit.event_id] = edit
         edits = sorted(versions.values(), key=lambda m: m.ts)
         if not edits and message.edited_ts:
@@ -4372,6 +5267,19 @@ class MatrixSession:
             }
         elif reply_to:
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+        if reply_to:
+            # Highlight the person being replied to (a thread fallback with no
+            # real reply_to is skipped). Only when the target's sender is known
+            # from cache; guessing an mxid would ping the wrong account. Skip a
+            # self-reply: conventional clients do not ping you for quoting your
+            # own message.
+            target = self.cached_message(room_id, reply_to)
+            if (
+                target is not None
+                and target.sender
+                and target.sender != self.cfg.user_id
+            ):
+                content["m.mentions"] = {"user_ids": [target.sender]}
         try:
             resp = await self.client.room_send(
                 room_id,
@@ -4388,6 +5296,8 @@ class MatrixSession:
             # timeline until the echo arrives.
             timeline = self.timelines[room_id]
             if not any(m.event_id == resp.event_id for m in timeline):
+                if len(timeline) == TIMELINE_CAP:
+                    self._fold_evicted(room_id, timeline[0])
                 timeline.append(
                     Message(
                         sender=self.cfg.user_id,
@@ -4430,17 +5340,23 @@ class MatrixSession:
             return False, str(exc)
         if hasattr(resp, "event_id") and resp.event_id:
             # Cache the edit right away so the very next redraw folds it; the
-            # sync echo later merges on the event id.
-            self.timelines[room_id].append(
-                Message(
-                    sender=self.cfg.user_id,
-                    sender_name=self.my_name,
-                    body=text,
-                    ts=int(time.time() * 1000),
-                    event_id=resp.event_id,
-                    replaces=target.event_id,
+            # sync echo later merges on the event id. Dedup like send(): if the
+            # echo beat us here the row is already cached, so do not add a
+            # second copy of the same edit.
+            timeline = self.timelines[room_id]
+            if not any(m.event_id == resp.event_id for m in timeline):
+                if len(timeline) == TIMELINE_CAP:
+                    self._fold_evicted(room_id, timeline[0])
+                timeline.append(
+                    Message(
+                        sender=self.cfg.user_id,
+                        sender_name=self.my_name,
+                        body=text,
+                        ts=int(time.time() * 1000),
+                        event_id=resp.event_id,
+                        replaces=target.event_id,
+                    )
                 )
-            )
             self.last_event_id[room_id] = resp.event_id
             return True, resp.event_id
         return False, getattr(resp, "message", "edit failed")
@@ -4712,12 +5628,39 @@ class MatrixSession:
         return event_id
 
     def total_unread(self) -> int:
-        """Unread notifications summed across every joined room (spaces
-        carry none), for the terminal titlebar counter."""
-        return sum(
-            room.unread_notifications or 0
-            for room in self.client.rooms.values()
-        )
+        """Unread notifications across every room the dashboard counts, for
+        the terminal titlebar. The live rooms, plus the quiet rooms that
+        survive only in the room_meta snapshot on a resumed launch (a room
+        idle since the resume token is never re-delivered by sync, so it is
+        absent from client.rooms but still shows on the dashboard). Spaces
+        carry none. Counting the snapshot rooms is what keeps the titlebar
+        total matching the dashboard's."""
+        meta = self.state.get("room_meta") or {}
+        total = 0
+        for room_id, room in self.client.rooms.items():
+            if getattr(room, "room_type", None) == "m.space":
+                continue
+            snap = meta.get(room_id)
+            if isinstance(snap, dict) and snap.get("is_space"):
+                # A live room with no create state has room_type None, but the
+                # snapshot knows it is a space; the dashboard skips it, so do we.
+                continue
+            if room_id in self._placeholder_rooms and isinstance(snap, dict):
+                # nio never filled a placeholder in, so its live counter is a
+                # stand-in 0: the snapshot holds the real badge (as the
+                # dashboard does for placeholder rooms).
+                total += int(snap.get("unread") or 0)
+                continue
+            total += room.unread_notifications or 0
+        for room_id, snap in meta.items():
+            if (
+                room_id in self.client.rooms
+                or not isinstance(snap, dict)
+                or snap.get("is_space")
+            ):
+                continue
+            total += int(snap.get("unread") or 0)
+        return total
 
     def check_summary(self) -> dict:
         """The --check report for this session: rebuild the dashboard
@@ -4808,33 +5751,54 @@ class MatrixSession:
             event_id = self.last_event_id.get(room_id)
             if not event_id or self._marker_sent.get(room_id) == event_id:
                 return
-            # m.fully_read should name a MAIN-TIMELINE message: last_event_id
-            # may be a reaction or redaction id, and thread replies collapse
-            # out of the room view, so a marker at any of those is invisible
-            # to the unread divider on the next open. Edits map to the
-            # message they rewrite, unless that target is itself a thread
-            # reply.
+            # m.fully_read should name a MAIN-TIMELINE, non-edit message:
+            # last_event_id may be a reaction, redaction, edit or thread-reply
+            # id, and a marker at any of those is invisible to the unread
+            # divider on the next open. Edit rows are skipped outright: an edit
+            # as the newest row would drag the marker back to the message it
+            # rewrites, past newer main rows below it. Only a row that is
+            # itself a non-edit, non-thread message anchors fully_read.
             rows = list(self.timelines.get(room_id) or ())
-            by_id = {m.event_id: m for m in rows if m.event_id}
-            fully_read = event_id
+            fully_read = None
             for m in reversed(rows):
                 if not m.event_id or m.pending:
                     continue
-                if m.thread_root:
-                    continue  # collapsed out of the room view
-                target = by_id.get(m.replaces) if m.replaces else None
-                if target is not None and target.thread_root:
-                    continue  # an edit of a thread reply is just as invisible
-                fully_read = m.replaces or m.event_id
+                if m.thread_root or m.replaces:
+                    continue  # thread replies collapse out; edits are not anchors
+                fully_read = m.event_id
                 break
+            ok = False
             try:
-                await self.client.room_read_markers(
-                    room_id, fully_read_event=fully_read, read_event=event_id
-                )
+                if fully_read is not None:
+                    resp = await self.client.room_read_markers(
+                        room_id, fully_read_event=fully_read, read_event=event_id
+                    )
+                    # nio returns an error OBJECT (not a raise) on 5xx/403.
+                    ok = isinstance(resp, RoomReadMarkersResponse)
+                else:
+                    # No safe main-timeline row (none cached, or every row is a
+                    # thread reply/edit): send an UNTHREADED public read receipt
+                    # only. nio's room_read_markers always sets m.fully_read, so
+                    # it cannot do receipt-only and Synapse 400s a thread-reply
+                    # fully_read; post m.read raw instead. _get_json returns the
+                    # response dict ({} on success) or None on any failure.
+                    resp = await self._get_json(
+                        "POST",
+                        f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}"
+                        "/read_markers",
+                        {"m.read": event_id},
+                    )
+                    ok = resp is not None
             except Exception:
-                return  # the next refresh retries; the marker is cosmetic
-            self._marker_sent[room_id] = event_id
+                ok = False  # the throttle below still stamps; the retry waits
+            # Throttle every completed attempt (success, error object, or
+            # exception) to one per MARK_READ_INTERVAL, so a persistent 4xx or
+            # an offline homeserver retries at most once per window instead of
+            # once per sync tick. Only a genuine success records _marker_sent,
+            # which suppresses the retry entirely.
             self._marker_time[room_id] = time.monotonic()
+            if ok:
+                self._marker_sent[room_id] = event_id
         finally:
             self._marker_tasks.pop(room_id, None)
 
@@ -4860,4 +5824,28 @@ class MatrixSession:
         self._persist_recency()
 
     def _persist_recency(self) -> None:
+        self._save_state_soon()
+
+    def _save_state_soon(self) -> None:
+        """Debounced state.json write. The recency and unread snapshots funnel
+        here once per sync tick while a room is open; a whole-file dump each
+        tick is wasteful at peak traffic. Write the latest self.state at most
+        once per STATE_SAVE_INTERVAL and leave anything newer pending. A
+        suppressed write is drained by the next sync's _record_room_timestamps
+        (and by close()), so staleness is bounded to about one sync long-poll
+        cycle, not a couple of seconds; still best-effort, since the file only
+        speeds up the next launch."""
+        self._state_dirty = True
+        if time.monotonic() - self._state_saved_at < STATE_SAVE_INTERVAL:
+            return
+        self._flush_state()
+
+    def _flush_state(self) -> None:
+        """Write a pending debounced state now. Called by close() (and any
+        clean-exit path) so no recency/unread snapshot is lost on a normal
+        quit; a no-op when nothing is pending."""
+        if not self._state_dirty:
+            return
         self.cfg.save_state(self.state)
+        self._state_dirty = False
+        self._state_saved_at = time.monotonic()

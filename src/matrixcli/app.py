@@ -1117,6 +1117,9 @@ class RoomScreen(VimCount, Screen):
         sender, previous day) carry; returns (rows, prev, prev_day) so an
         append can resume where the last draw stopped."""
         rows = []
+        # One pass over the on-screen window so each reply row resolves its
+        # target by dict lookup instead of a linear scan (see _render_message).
+        by_id = {m.event_id: m for m in self.messages if m.event_id}
         for i in range(start, len(self.messages)):
             m = self.messages[i]
             # A divider wherever the calendar day changes, so scrolled-back
@@ -1136,7 +1139,7 @@ class RoomScreen(VimCount, Screen):
                     Static(Text("── new ──", style="red"), classes="unread-marker")
                 )
                 prev = None  # same rule: the first unread names its sender
-            line = MessageLine(self._render_message(m, prev, i), i)
+            line = MessageLine(self._render_message(m, prev, by_id), i)
             if m.thread_root and (
                 self.threaded or m.thread_root in self.expanded
             ):
@@ -1304,20 +1307,19 @@ class RoomScreen(VimCount, Screen):
         return self.entry.room_id
 
     def _highlight(self, scroll: bool = True) -> None:
+        # One traversal: style every line and remember the selected one, so a
+        # j/k keystroke does not walk the whole widget list twice.
+        target = None
         for line in self.query(MessageLine):
-            line.set_class(line.msg_index == self.selected, "selected")
+            selected = line.msg_index == self.selected
+            line.set_class(selected, "selected")
+            if selected:
+                target = line
         # The Enter/Shift+Enter footer labels belong to the selected message,
         # so the footer has to re-evaluate them every time the selection moves.
         self.refresh_bindings()
-        if not scroll:
-            return
-        try:
-            target = next(
-                l for l in self.query(MessageLine) if l.msg_index == self.selected
-            )
-        except StopIteration:
-            return
-        target.scroll_visible(animate=False)
+        if scroll and target is not None:
+            target.scroll_visible(animate=False)
 
     def action_compact_on(self) -> None:
         self._toggle_compact()
@@ -1713,12 +1715,20 @@ class RoomScreen(VimCount, Screen):
             try:
                 known = {m.event_id for m in self.messages}
                 known.update(m.event_id for m in self.older)
+                # The oldest row on screen: the archive folds the live window
+                # in, so its newest rows overlap what is shown. Tell load_older
+                # to skip that overlap, or the first few batches would be all
+                # already-known rows and "k" would feel dead.
+                held = [*self.messages, *self.older]
+                before_ts = min((m.ts for m in held), default=None)
                 # A batch can consist entirely of events we already have;
                 # skip past those, bounded so a dead room cannot loop
                 # forever.
                 fresh: list = []
                 for _ in range(3):
-                    batch = await self.app.session.load_older(self.entry.room_id)
+                    batch = await self.app.session.load_older(
+                        self.entry.room_id, before_ts=before_ts
+                    )
                     if batch is None:
                         # A failed request, not the start of history: stay
                         # retryable, the next "k" at the top tries again.
@@ -1993,7 +2003,7 @@ class RoomScreen(VimCount, Screen):
 
         self.run_worker(toggle())
 
-    def _render_message(self, m, prev_sender, index):
+    def _render_message(self, m, prev_sender, by_id):
         """One message as a left-aligned, two-column grid. The sender name is
         shown only when the speaker changes; the timestamp sits in the left
         margin in front of the first body line. In threaded view, reply
@@ -2019,17 +2029,30 @@ class RoomScreen(VimCount, Screen):
             # A one-line quote of the replied-to message. The loaded window
             # is the best source (current text, display name); a target
             # outside it falls back to what the sender's text fallback said.
-            target = next(
-                (
-                    x
-                    for x in self.messages
-                    if m.reply_to and x.event_id == m.reply_to
-                ),
-                None,
+            target = by_id.get(m.reply_to) if m.reply_to else None
+            # A deleted target must not have its old text quoted here (it is
+            # gone from the server and the composer's reply preview hides it
+            # too). An on-screen target carries its own redaction flag; only a
+            # target outside the window needs the cache lookup (see is_redacted).
+            redacted_target = bool(target and target.redacted_ts) or (
+                bool(m.reply_to)
+                and target is None
+                and self.app.session.is_redacted(self.entry.room_id, m.reply_to)
             )
-            if (
+            if redacted_target:
+                if target is not None and not self.show_ids:
+                    qname = (
+                        self.app.session.my_name
+                        if target.sender == self.app.session.cfg.user_id
+                        else target.sender_name
+                    )
+                elif target is not None:
+                    qname = target.sender
+                else:
+                    qname = m.reply_name
+                qtext = ""
+            elif (
                 target is not None
-                and not target.redacted_ts
                 and (target.body or "").strip()
             ):
                 if self.show_ids:
@@ -2067,7 +2090,9 @@ class RoomScreen(VimCount, Screen):
             grid.add_row(time_cell, tomb)
         elif m.media_url:
             label = Text()
-            label.append(f"📎 {m.media_name or body}", style="bold deep_sky_blue1")
+            icon = "🙂" if m.sticker else "📎"
+            name = ("sticker: " if m.sticker else "") + (m.media_name or body)
+            label.append(f"{icon} {name}", style="bold deep_sky_blue1")
             size = _fmt_size(m.media_size)
             if size:
                 label.append(f"  ({size})", style="dim")
@@ -2077,6 +2102,14 @@ class RoomScreen(VimCount, Screen):
                 label.append(" @", style="bold red")
             self._mark_history(label, m)
             grid.add_row(time_cell, label)
+        elif m.emote:
+            # IRC /me convention: "* <sender> <action>", in the action style.
+            action = Text(f"* {name} ", style="italic")
+            action.append(body, style="italic")
+            if m.mentions_me:
+                action.append(" @", style="bold red")
+            self._mark_history(action, m)
+            grid.add_row(time_cell, action)
         else:
             # Only an unconfirmed local echo renders gray, so gray
             # unambiguously means "not on the server yet". _finish_send
@@ -2686,7 +2719,9 @@ class RoomScreen(VimCount, Screen):
         if not ok:
             # Before the is_attached gate: a failure must be reported even
             # after leaving the room. The room is named because the toast
-            # can appear anywhere in the app.
+            # can appear anywhere in the app. Park the text in the drafts too
+            # (mirroring _finish_edit), so leaving the room does not lose it.
+            self.app.session.drafts[self._draft_key()] = text
             self.app.notify(
                 f"Failed to send in {self.entry.title}: {info}",
                 severity="error",
@@ -4587,6 +4622,11 @@ class HomeScreen(VimCount, Screen):
         # (spaces, invites, empty placeholders).
         Binding("f", "favourite_add", "Favourite"),
         Binding("f", "favourite_remove", "Unfavourite"),
+        # One key, two labels like "f": check_action enables "Decline" on an
+        # invite row and "Leave" on a joined room; both confirm first, and
+        # both are hidden on rows they cannot apply to (spaces, placeholders).
+        Binding("x", "reject_invite", "Decline"),
+        Binding("x", "leave_room", "Leave"),
         # Two labels for one key, reading as state: shown only on a
         # highlighted space, "c" flips whether its rooms are cached to disk.
         # Hidden when [cache] messages is off: the toggle would do nothing.
@@ -4863,6 +4903,12 @@ class HomeScreen(VimCount, Screen):
                 return False
             wants_remove = action == "favourite_remove"
             return entry.is_favourite == wants_remove
+        if action == "reject_invite":
+            entry = self._selected_entry()
+            return entry is not None and entry.is_invite
+        if action == "leave_room":
+            entry = self._selected_entry()
+            return entry is not None and not entry.is_space and not entry.is_invite
         if action in ("cache_on", "cache_off"):
             session = self.app.session
             if not session.cfg.cache_messages:
@@ -5074,22 +5120,16 @@ class HomeScreen(VimCount, Screen):
             return
         entry = event.item.entry
         if entry.is_invite:
-            # In a worker: the join is a network round trip and must not
-            # block the dashboard's keys.
-            async def accept() -> None:
-                ok, msg = await self.app.session.accept_invite(entry.room_id)
-                self.app.notify(
-                    f"{entry.title}: {msg}",
-                    severity="information" if ok else "error",
-                    timeout=6,
-                    markup=False,
-                )
-                if ok and self.is_attached:
-                    # The joined room arrives with the next sync; redraw now
-                    # so the invite disappears immediately.
-                    await self.refresh_data()
+            # Enter accepts, but joining is irreversible-ish (you re-enter the
+            # room), so confirm first instead of acting on a stray keystroke.
+            def when_answered(yes) -> None:
+                if yes:
+                    self.run_worker(self._finish_accept(entry))
 
-            self.run_worker(accept())
+            self.app.push_screen(
+                ConfirmScreen(f"Accept the invitation to {entry.title}?"),
+                when_answered,
+            )
             return
         if entry.is_space:
             # Selecting a space loads its rooms into the column below.
@@ -5108,6 +5148,73 @@ class HomeScreen(VimCount, Screen):
             self.run_worker(load_space())
         else:
             self.app.open_room(entry)
+
+    async def _finish_accept(self, entry) -> None:
+        ok, msg = await self.app.session.accept_invite(entry.room_id)
+        self.app.notify(
+            f"{entry.title}: {msg}",
+            severity="information" if ok else "error",
+            timeout=6,
+            markup=False,
+        )
+        # The joined room arrives with the next sync; redraw now so the
+        # invite disappears immediately.
+        if ok and self.is_attached:
+            await self.refresh_data()
+
+    def action_reject_invite(self) -> None:
+        entry = self._selected_entry()
+        if entry is None or not entry.is_invite:
+            return
+
+        def when_answered(yes) -> None:
+            if yes:
+                self.run_worker(self._finish_reject(entry))
+
+        self.app.push_screen(
+            ConfirmScreen(f"Decline the invitation to {entry.title}?"),
+            when_answered,
+        )
+
+    async def _finish_reject(self, entry) -> None:
+        ok, msg = await self.app.session.reject_invite(entry.room_id)
+        self.app.notify(
+            f"{entry.title}: {msg}",
+            severity="information" if ok else "error",
+            timeout=6,
+            markup=False,
+        )
+        if ok and self.is_attached:
+            await self.refresh_data()
+
+    def action_leave_room(self) -> None:
+        entry = self._selected_entry()
+        if entry is None or entry.is_space or entry.is_invite:
+            return
+
+        def when_answered(yes) -> None:
+            if yes:
+                self.run_worker(self._finish_leave(entry))
+
+        self.app.push_screen(
+            ConfirmScreen(
+                f"Leave {entry.title}?\n\n"
+                "This discards the locally kept history for this room, "
+                "including deleted messages and edit history."
+            ),
+            when_answered,
+        )
+
+    async def _finish_leave(self, entry) -> None:
+        ok, msg = await self.app.session.leave_room(entry.room_id)
+        self.app.notify(
+            f"{entry.title}: {msg}",
+            severity="information" if ok else "error",
+            timeout=6,
+            markup=False,
+        )
+        if ok and self.is_attached:
+            await self.refresh_data()
 
     async def _toggle_favourite(self) -> None:
         entry = self._selected_entry()
@@ -5595,25 +5702,55 @@ class MatrixApp(App):
                         await self.session.client.keys_upload()
                     except Exception:
                         pass  # the next sync tick retries
-                self.session._record_room_timestamps(resp)
-                # m.space.child changes never update the raw-state child map
-                # behind the Rooms column on their own; refetch only the
-                # spaces this sync touched.
-                for space_id in self.session.spaces_with_child_changes(resp):
-                    await self.session.refresh_space_children(space_id)
-                self.action_refresh_home()
-                _refresh_terminal_title(self)  # unread count may have moved
-                for screen in self.screen_stack:
-                    if isinstance(screen, RoomScreen):
-                        # A worker, NOT call_later: refresh_messages awaits
-                        # the network, and on the App's own pump a stalled
-                        # request blocks every key event. Exclusive per
-                        # screen so a slow reload is superseded, not stacked.
-                        screen.run_worker(
-                            screen.refresh_messages(),
-                            group="refresh_messages",
-                            exclusive=True,
-                        )
+                # Everything below processes the sync response; a raise in any
+                # of it (a malformed room, a refresh bug) must not end the loop
+                # and freeze every live update. Log and wait for the next tick.
+                try:
+                    self.session._record_room_timestamps(resp)
+                    # m.space.child changes never update the raw-state child map
+                    # behind the Rooms column on their own; refetch only the
+                    # spaces this sync touched.
+                    for space_id in self.session.spaces_with_child_changes(resp):
+                        await self.session.refresh_space_children(space_id)
+                    self.action_refresh_home()
+                    _refresh_terminal_title(self)  # unread count may have moved
+                    # A room key that just healed a placeholder (see
+                    # _on_room_key) does not move last_event_id, so the gated
+                    # live-refresh would skip it; clear the gate for those rooms.
+                    heal = self.session._heal_refetch
+                    if heal:
+                        self.session._heal_refetch = set()
+                    for screen in self.screen_stack:
+                        if isinstance(screen, RoomScreen):
+                            if screen.entry.room_id in heal:
+                                screen._last_seen_event = None
+                            # A gappy sync can stale the archive mid-visit;
+                            # start_backfill is only called at mount otherwise,
+                            # so the repair would wait until reopen. Idempotent
+                            # (a no-op for a room already walking or done), so
+                            # kicking it every sync just starts a freshly stale
+                            # room's walk this visit. Back off a walk that just
+                            # failed so a dead network is retried every few
+                            # seconds, not on every (fast-returning) sync tick.
+                            rid = screen.entry.room_id
+                            failed_at = self.session._backfill_failed_at.get(
+                                rid, 0.0
+                            )
+                            if time.monotonic() - failed_at >= 5.0:
+                                self.session.start_backfill(rid)
+                            # A worker, NOT call_later: refresh_messages awaits
+                            # the network, and on the App's own pump a stalled
+                            # request blocks every key event. Exclusive per
+                            # screen so a slow reload is superseded, not stacked.
+                            screen.run_worker(
+                                screen.refresh_messages(),
+                                group="refresh_messages",
+                                exclusive=True,
+                            )
+                except Exception:
+                    logging.getLogger("matrixcli").exception(
+                        "sync post-processing failed; continuing"
+                    )
             elif getattr(resp, "status_code", None) == "M_UNKNOWN_TOKEN":
                 # Token revoked (signed out elsewhere): retrying can never
                 # succeed; drop the cached token and exit so the next launch

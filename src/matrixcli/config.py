@@ -614,8 +614,11 @@ class Config:
 
     @property
     def _timeline_cache_path(self) -> Path:
-        # Lives in the store directory: created 0o700, and _reset_store wipes
-        # its files, which is exactly right for a cache of decrypted content.
+        # Lives in the store directory (created 0o700), but _reset_store
+        # deliberately preserves this file and the archive/media dirs: a
+        # pickle-key failure never touches the store key the cache is encrypted
+        # under, so the cache stays readable and holds history (redactions,
+        # edits) the server can no longer return.
         return self.store_path / "timelines.cache"
 
     def _timeline_cache_aes_key(self) -> bytes:
@@ -764,8 +767,10 @@ class Config:
 
     def clear_timeline_cache(self) -> None:
         """Delete the whole message cache: the main file, every per-room
-        archive, and the media previews (used by --import-keys and by
-        `[cache] messages = false`)."""
+        archive, and the media previews. Used when `[cache] messages = false`
+        (nothing decrypted may live on disk). NOT used by --import-keys, which
+        prunes only the no-key placeholders in place and keeps the files that
+        hold redacted bodies and edit versions."""
         try:
             self._timeline_cache_path.unlink()
         except OSError:
