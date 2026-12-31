@@ -803,6 +803,12 @@ class MatrixSession:
         # previous 'k' unlock persisted them (keyringless hosts keep them in
         # memory for the session only); unlock_cross_signing fills/saves them.
         self._cross_signing: dict[str, bytes] = cfg.load_cross_signing()
+        # The most recent m.key.verification.request from one of our own
+        # sessions, as (event, monotonic seen-time). The live sync loop records
+        # it even when :verify is not armed, so arming the responder can answer
+        # a request that landed a moment earlier instead of waiting for one the
+        # other device will not resend (see _record_verify_request).
+        self._last_verify_request: tuple | None = None
         self.my_name = cfg.user_id  # our own display name, filled on first sync
         self.direct_by_room: dict[str, str] = {}  # room_id -> other user id
         # Rooms whose pending invite was flagged is_direct, room_id -> peer:
@@ -1029,6 +1035,13 @@ class MatrixSession:
         # callbacks: nio stores an arriving Megolm session BEFORE running this,
         # so a refetch flagged here decrypts the placeholder it heals.
         self.client.add_to_device_callback(self._on_room_key, RoomKeyEvent)
+        # Also persistent and additive: record the latest verification request
+        # so an arming responder can answer one that arrived just before, which
+        # the sync loop would otherwise have consumed and dropped (nio never
+        # replays a to-device event). See _record_verify_request.
+        self.client.add_to_device_callback(
+            self._record_verify_request, UnknownToDeviceEvent
+        )
 
         # nio decrypts a /messages chunk in place before room_messages()
         # returns, and the decrypted event it substitutes rebuilds
@@ -2194,12 +2207,31 @@ class MatrixSession:
 
     # --- interactive SAS (emoji) device verification ----------------------
 
+    async def _record_verify_request(self, event) -> None:
+        """Stash the latest verification request from one of our own sessions,
+        with the time we saw it, so begin_verification can answer it even when
+        it landed just before :verify was armed. Runs on every sync, armed or
+        not; a request handled while armed clears it again (see on_unknown)."""
+        try:
+            content = event.source.get("content", {})
+            if (
+                event.source.get("type") == "m.key.verification.request"
+                and event.sender == self.cfg.user_id
+                and content.get("transaction_id")
+                and content.get("from_device")
+            ):
+                self._last_verify_request = (event, time.monotonic())
+        except Exception:
+            pass
+
     async def prepare_verification(self) -> None:
         """Drain any stale to-device backlog from earlier cancelled attempts
         before the plain-CLI flow starts listening. Draining happens here,
         with no callbacks registered, so old request/cancel events don't trip
-        the live handler. (The TUI needs none of this: its sync loop has been
-        consuming to-device events all along.)"""
+        the live handler. (The TUI needs no drain: its sync loop consumes
+        to-device events continuously, and _record_verify_request keeps the
+        last request so an arming responder can still answer one that arrived
+        a moment before it armed.)"""
         # These syncs advance the stored token past whatever arrives; restore
         # the cache and record each response (as the normal sync path does) so
         # --verify does not silently consume unread messages the next launch
@@ -2368,6 +2400,7 @@ class MatrixSession:
                 active["txn"] = txn
                 active["other_user"] = event.sender
                 active["other_device"] = from_device
+                self._last_verify_request = None  # consumed; never replay it
                 await say(
                     f"got verification request from your device {from_device}; "
                     "replying ready…"
@@ -2649,6 +2682,19 @@ class MatrixSession:
                     "timestamp": int(time.time() * 1000),
                 },
             )
+        elif self._last_verify_request is not None:
+            # Responder: the other device may have sent its request a moment
+            # before we armed, and the live sync loop already consumed it. If it
+            # is still fresh, answer that one now (on_unknown replies ready)
+            # instead of waiting for a resend that will never come. A failure
+            # here just falls through to waiting, so the user can restart it.
+            event, seen = self._last_verify_request
+            self._last_verify_request = None
+            if time.monotonic() - seen < 120:
+                try:
+                    await on_unknown(event)
+                except Exception:
+                    _verify_log.exception("replay of a pending request failed")
 
         async def stop() -> None:
             self.client.to_device_callbacks = [

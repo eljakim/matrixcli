@@ -3815,10 +3815,11 @@ class VerifyScreen(ModalScreen):
         elif self._verifying:
             text.append("Waiting for a verification request...\n", style="bold")
             text.append(
-                "Start it from another session for this account "
-                f"({self.app.session.client.device_id}): in Element, Settings -> "
-                "Sessions -> this session -> Verify; in another matrixcli, select "
-                "this session in :verify and press v."
+                "Start it now from another session for this account "
+                f"({self.app.session.client.device_id}); if it was already "
+                "waiting there, cancel and start it again. In Element, Settings "
+                "-> Sessions -> this session -> Verify; in another matrixcli, "
+                "select this session in :verify and press v."
             )
             if self._status:
                 text.append(f"\n\n{self._status}", style="dim")

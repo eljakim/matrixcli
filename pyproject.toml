@@ -1,6 +1,6 @@
 [project]
 name = "matrixcli"
-version = "3.10"
+version = "3.11"
 description = "A terminal Matrix client with an unread-first home dashboard, end-to-end encryption, and system-keyring credentials"
 authors = [{ name = "Eljakim" }]
 readme = "README.md"

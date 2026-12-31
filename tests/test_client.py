@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -6497,14 +6498,20 @@ class TestBeginVerification:
         assert session.state["master_keys"] == {ME: "MASTERKEY"}
         assert session.cfg.load_state()["master_keys"] == {ME: "MASTERKEY"}
         # The verification handlers are gone after stop(); only the persistent
-        # room-key callback (registered in _new_client, not by the handshake)
-        # remains.
+        # callbacks (registered in _new_client, not by the handshake) remain:
+        # the room-key healer and the verification-request recorder.
         from nio import RoomKeyEvent
+        from nio.events.to_device import UnknownToDeviceEvent
 
         assert [cb.filter for cb in session.client.to_device_callbacks] == [
-            RoomKeyEvent
+            RoomKeyEvent,
+            UnknownToDeviceEvent,
         ]
         assert session.client.to_device_callbacks[0].func == session._on_room_key
+        assert (
+            session.client.to_device_callbacks[1].func
+            == session._record_verify_request
+        )
 
     def test_mismatch_cancels_with_reject(self, session):
         outcome, sent, _, _ = self.run_flow(session, mac_before_answer=False, answer=False)
@@ -6529,6 +6536,48 @@ class TestBeginVerification:
             "m.key.verification.cancel",
             {"code": "m.user", "reason": "Verification cancelled", "transaction_id": "txn"},
         )
+
+    def test_request_before_arming_is_still_answered(self, session):
+        """A request the live sync loop consumed before :verify was armed is
+        recorded by the persistent _record_verify_request, and begin_verification
+        replays it so a ready still goes out without the peer resending."""
+        sent = self.wire(session)
+
+        async def main():
+            # Arrives while nothing is armed: only the persistent recorder runs.
+            await self.deliver(session, self.ev("m.key.verification.request", {
+                "transaction_id": "txn", "from_device": "WEB",
+                "methods": ["m.sas.v1"], "timestamp": 1,
+            }))
+            assert session._last_verify_request is not None
+            result, stop = await session.begin_verification(lambda e: None)
+            await stop()
+            return result.result()
+
+        asyncio.run(main())
+        assert sent[0][0] == "m.key.verification.ready"
+        assert sent[0][1]["from_device"] == "CLI"
+        assert sent[0][1]["transaction_id"] == "txn"
+        # Consumed on the replay, so a later arm does not re-answer a dead one.
+        assert session._last_verify_request is None
+
+    def test_a_stale_recorded_request_is_not_replayed(self, session):
+        """A request older than the freshness window is dropped on arming, not
+        answered: the other device has long since stopped waiting on it."""
+        sent = self.wire(session)
+        request = self.ev("m.key.verification.request", {
+            "transaction_id": "txn", "from_device": "WEB",
+            "methods": ["m.sas.v1"], "timestamp": 1,
+        })
+        session._last_verify_request = (request, time.monotonic() - 1000)
+
+        async def main():
+            _, stop = await session.begin_verification(lambda e: None)
+            await stop()
+
+        asyncio.run(main())
+        assert not any(t == "m.key.verification.ready" for t, _ in sent)
+        assert session._last_verify_request is None
 
     def test_peer_cancel_and_no_emoji_support(self, session):
         sent = self.wire(session)
@@ -6928,6 +6977,7 @@ class TestInitiatorSAS:
             sess.cfg = cfg
             sess.state = {}
             sess._cross_signing = {}
+            sess._last_verify_request = None
             client = AsyncClient(homeserver="https://hs", user=ME, device_id=device_id,
                                  store_path=d, config=AsyncClientConfig(store_sync_tokens=False))
             client.restore_login(ME, device_id, "tok" + device_id)
